@@ -73,6 +73,7 @@ namespace e_Pas_CMS.ViewModels
 
         public List<string> ExpenseWarnings { get; set; } = new();
         public bool CanFinanceEdit { get; set; }
+        public bool FinanceDecisionPending { get; set; }
 
         public List<InvoicePrintLineVM> PrintLines { get; set; } = new();
 

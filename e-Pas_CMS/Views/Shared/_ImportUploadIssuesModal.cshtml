@@ -1,0 +1,85 @@
+@using System.Text.Json
+@using e_Pas_CMS.ViewModels
+@{
+    var duplicateWarning = TempData["ImportDuplicateWarning"] as string;
+    var payload = TempData["ImportIssuesJson"] as string;
+    var issues = string.IsNullOrWhiteSpace(payload)
+        ? new List<ImportUploadIssue>()
+        : JsonSerializer.Deserialize<List<ImportUploadIssue>>(payload) ?? new List<ImportUploadIssue>();
+    var issueCount = TempData["ImportIssueCount"] is int n ? n : issues.Count;
+}
+@if (!string.IsNullOrWhiteSpace(duplicateWarning))
+{
+    <div class="alert alert-warning" role="alert"><i class="bi bi-exclamation-triangle me-1"></i>@duplicateWarning</div>
+}
+@if (issues.Count > 0)
+{
+    <div class="modal fade" id="importUploadIssuesModal" tabindex="-1"
+         aria-labelledby="importUploadIssuesTitle" aria-hidden="true">
+        <div class="modal-dialog modal-xl modal-dialog-scrollable">
+            <div class="modal-content">
+                <div class="modal-header bg-light">
+                    <h5 class="modal-title" id="importUploadIssuesTitle">
+                        <i class="bi bi-exclamation-triangle-fill text-danger me-2"></i>
+                        Upload dibatalkan — detail konflik (@issueCount)
+                    </h5>
+                    <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Tutup"></button>
+                </div>
+                <div class="modal-body">
+                    <p class="text-muted mb-3">
+                        Tidak ada perubahan dari upload gagal yang disimpan.
+                        Baris menunjukkan posisi record dalam CSV (baris 1 adalah header).
+                    </p>
+                    <div class="table-responsive">
+                        <table class="table table-sm table-bordered table-striped align-middle">
+                            <thead class="table-light">
+                                <tr>
+                                    <th scope="col">Baris CSV</th>
+                                    <th scope="col">SPBU</th>
+                                    <th scope="col">Tanggal audit</th>
+                                    <th scope="col">Nomor invoice terkait</th>
+                                    <th scope="col">Status database</th>
+                                    <th scope="col">Alasan / tindakan</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                @foreach (var issue in issues)
+                                {
+                                    <tr>
+                                        <td class="text-nowrap fw-semibold">@(issue.RowNumber <= 0 ? "-" : issue.RowNumber.ToString())</td>
+                                        <td class="text-nowrap">@issue.SpbuNo</td>
+                                        <td class="text-nowrap">@issue.AuditDate</td>
+                                        <td style="overflow-wrap:anywhere">@issue.InvoiceNo</td>
+                                        <td>@issue.ExistingStatus</td>
+                                        <td>@issue.Reason</td>
+                                    </tr>
+                                }
+                            </tbody>
+                        </table>
+                    </div>
+                    @if (issueCount > issues.Count)
+                    {
+                        <p class="text-muted small">Menampilkan @issues.Count dari @issueCount temuan pertama. Periksa log server jika diperlukan.</p>
+                    }
+                    <div class="alert alert-info mb-0">
+                        <i class="bi bi-info-circle me-1"></i>
+                        Untuk invoice yang sedang diproses/di-review, jangan gunakan REPLACE
+                        tanpa pemeriksaan Finance. Jika bentrok nomor invoice berulang,
+                        hubungi administrator.
+                    </div>
+                </div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-primary" data-bs-dismiss="modal">Mengerti</button>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script>
+        document.addEventListener('DOMContentLoaded', function() {
+            var popup = document.getElementById('importUploadIssuesModal');
+            if (popup && window.bootstrap && window.bootstrap.Modal) {
+                window.bootstrap.Modal.getOrCreateInstance(popup).show();
+            }
+        });
+    </script>
+}

@@ -24,27 +24,21 @@
     // Pertahankan desain template asli; hanya data baris yang dipaginasi.
     // Maksimal 30 item/lembar. Lembar penutup disisakan ruang untuk bank dan tanda tangan.
     var allPrintLines = (Model.PrintLines ?? new List<InvoicePrintLineVM>())
-        .OrderBy(x => x.Date)
+        .OrderBy(x => x.Date.Date)
         .ThenBy(x => x.Description)
+        .ThenBy(x => x.Date)
         .ToList();
     var printPages = new List<List<InvoicePrintLineVM>>();
     const int maxRowsPerPage = 30;
-    const int preferredFinalRows = 18;
-    if (allPrintLines.Count <= maxRowsPerPage)
+    const int finalPageRows = 12;
+    var offset = 0;
+    while (allPrintLines.Count - offset > finalPageRows)
     {
-        printPages.Add(allPrintLines);
+        var count = Math.Min(maxRowsPerPage, allPrintLines.Count - offset - finalPageRows);
+        printPages.Add(allPrintLines.GetRange(offset, count));
+        offset += count;
     }
-    else
-    {
-        var offset = 0;
-        while (allPrintLines.Count - offset > maxRowsPerPage)
-        {
-            var count = Math.Min(maxRowsPerPage, allPrintLines.Count - offset - preferredFinalRows);
-            printPages.Add(allPrintLines.GetRange(offset, count));
-            offset += count;
-        }
-        printPages.Add(allPrintLines.Skip(offset).ToList());
-    }
+    printPages.Add(allPrintLines.Skip(offset).ToList());
 
     // Bank, homebase dan ID Auditor berasal dari app_user via InvoiceController.
     // Tampilkan tanda '-' apabila rekening belum diinput.
@@ -454,21 +448,69 @@
                     min-height: 50px;
                 }
 
-                .invoice-sheet-dense .invoice-table th,
-                .invoice-sheet-dense .invoice-table td {
+                .invoice-sheet-final {
+                    break-inside: avoid;
+                    page-break-inside: avoid;
+                }
+
+                .invoice-table tr {
+                    break-inside: avoid;
+                    page-break-inside: avoid;
+                }
+
+                .sign-grid {
+                    gap: 5px 10px;
+                }
+
+                .sign-card {
+                    padding: 5px 7px;
+                    min-height: 36px;
+                }
+
+                .notes-block + .notes-block {
+                    margin-top: 3px;
+                }
+
+                .after-table {
+                    gap: 12px;
+                    margin-top: 5px;
+                    grid-template-columns: 1fr 40%;
+                }
+
+                .bottom-section {
+                    gap: 12px;
+                    margin-top: 5px;
+                    grid-template-columns: 30% 1fr;
+                }
+
+                .top-header {
+                    grid-template-columns: 29% 1fr 25%;
+                    gap: 8px;
+                }
+
+                .invoice-table td {
+                    overflow-wrap: anywhere;
+                }
+
+                .invoice-table .currency {
+                    white-space: normal;
+                }
+
+                .invoice-sheet-final .invoice-table th,
+                .invoice-sheet-final .invoice-table td {
                     font-size: 6.6px;
                     padding: 1px 2px;
                 }
 
-                .invoice-sheet-dense .invoice-table td {
+                .invoice-sheet-final .invoice-table td {
                     height: 11px;
                 }
 
-                .invoice-sheet-dense .after-table {
+                .invoice-sheet-final .after-table {
                     margin-top: 6px;
                 }
 
-                .invoice-sheet-dense .bottom-section {
+                .invoice-sheet-final .bottom-section {
                     margin-top: 6px;
                 }
 
@@ -492,7 +534,8 @@
         var isLastPage = pageIndex == printPages.Count - 1;
         var previousLines = printPages.Take(pageIndex).Sum(p => p.Count);
         var rowCount = Math.Max(pageLines.Count, isLastPage ? 12 : 0);
-        var sheetClass = isLastPage && pageLines.Count > 20 ? "invoice-sheet invoice-sheet-dense" : "invoice-sheet";
+        var sheetClass = isLastPage ? "invoice-sheet invoice-sheet-final" : "invoice-sheet";
+        var carried = printPages.Take(pageIndex).SelectMany(x => x).ToList();
 
         <div class="@sheetClass">
             <div class="top-header">
@@ -606,7 +649,15 @@
                             <tr>
                                 <td colspan="2"></td>
                                 <td class="summary-label">Brought forward from continuation sheet</td>
-                                <td colspan="9"></td>
+                                <td></td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.Total))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.AuditFee))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.Lumpsum))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.BpjsKesehatan))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.BpjsKetenagakerjaan))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.VehicleMaintenance))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.Internet))</td>
+                                <td class="currency">@Rupiah(carried.Sum(x => x.Other))</td>
                             </tr>
                             <tr>
                                 <td colspan="2"></td>
@@ -673,26 +724,29 @@
                             </table>
                         </div>
 
-                        <div class="sign-grid">
-                            <div class="sign-card">
-                                <div class="sign-role">Requestor</div>
-                                <div class="sign-name">@Model.EmployeeName</div>
-                                <div class="sign-meta"><span>SUBMITTED</span><span>@Model.ClaimDate.ToString("dd/MM/yyyy")</span></div>
-                            </div>
-                            <div class="sign-card">
-                                <div class="sign-role">Approval Level 1</div>
-                                <div class="sign-name">@ApprovalName(1, "tri.handayani")</div>
-                                <div class="sign-meta"><span>@ApprovalStatus(1)</span><span>@ApprovalDate(1)</span></div>
-                            </div>
-                            <div class="sign-card">
-                                <div class="sign-role">Approval Level 2</div>
-                                <div class="sign-name">@ApprovalName(2, "rommy.irawan")</div>
-                                <div class="sign-meta"><span>@ApprovalStatus(2)</span><span>@ApprovalDate(2)</span></div>
-                            </div>
-                            <div class="sign-card">
-                                <div class="sign-role">Approval Level 3</div>
-                                <div class="sign-name">@ApprovalName(3, "sabar.kembaren")</div>
-                                <div class="sign-meta"><span>@ApprovalStatus(3)</span><span>@ApprovalDate(3)</span></div>
+                        <div>
+                            <div class="bank-title">Signed:</div>
+                            <div class="sign-grid">
+                                <div class="sign-card">
+                                    <div class="sign-role">Requestor</div>
+                                    <div class="sign-name">@Model.EmployeeName</div>
+                                    <div class="sign-meta"><span>SUBMITTED</span><span>@Model.ClaimDate.ToString("dd/MM/yyyy")</span></div>
+                                </div>
+                                <div class="sign-card">
+                                    <div class="sign-role">Approval Level 1</div>
+                                    <div class="sign-name">@ApprovalName(1, "tri.handayani")</div>
+                                    <div class="sign-meta"><span>@ApprovalStatus(1)</span><span>@ApprovalDate(1)</span></div>
+                                </div>
+                                <div class="sign-card">
+                                    <div class="sign-role">Approval Level 2</div>
+                                    <div class="sign-name">@ApprovalName(2, "rommy.irawan")</div>
+                                    <div class="sign-meta"><span>@ApprovalStatus(2)</span><span>@ApprovalDate(2)</span></div>
+                                </div>
+                                <div class="sign-card">
+                                    <div class="sign-role">Approval Level 3</div>
+                                    <div class="sign-name">@ApprovalName(3, "sabar.kembaren")</div>
+                                    <div class="sign-meta"><span>@ApprovalStatus(3)</span><span>@ApprovalDate(3)</span></div>
+                                </div>
                             </div>
                         </div>
                     </div>

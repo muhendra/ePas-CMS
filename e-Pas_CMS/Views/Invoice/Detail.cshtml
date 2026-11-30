@@ -25,6 +25,7 @@
     {
         return status switch
         {
+            "IN_PROGRESS_SUBMIT" => "Menunggu Revisi / Submit Auditor",
             "UNDER_REVIEW" => "Menunggu Approval",
             "PENDING_APPROVAL" => "Menunggu Approval",
             "APPROVED" => "Disetujui",
@@ -53,7 +54,7 @@
         if (!value.HasValue)
             return "-";
 
-        return $"{value.Value:N0} KM";
+        return $"{value.Value:N2} KM";
     }
 
     string MoneyInputValue(decimal value)
@@ -1356,8 +1357,12 @@
     @* Jangan render @claimStatus / raw DB status di sini.
        Banner wajib memakai display label. *@
     <div class="status-banner @statusClass">
-        @statusText
+        @(Model.FinanceDecisionPending ? "Menunggu Review Finance" : statusText)
     </div>
+    @if (claimStatus == "IN_PROGRESS_SUBMIT" && !string.IsNullOrWhiteSpace(Model.RejectionReason))
+    {
+        <div class="alert alert-warning">Alasan revisi Finance: @Model.RejectionReason</div>
+    }
 
     <div class="invoice-card">
         <div class="info-grid">
@@ -1445,13 +1450,13 @@
         </div>
     </div>
 
-    <div class="invoice-card">
+    <div class="invoice-card" id="spbu-details" style="scroll-margin-top:80px">
         <h2 class="section-title">Rincian Item SPBU</h2>
         <div class="d-flex flex-wrap align-items-center gap-2 mb-3">
             <label for="spbuDateFilter" class="fw-semibold mb-0">Filter tanggal audit:</label>
             <input type="date" id="spbuDateFilter" class="form-control form-control-sm" style="max-width:180px" />
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('spbuDateFilter').value=''; filterSpbuRows();">Semua tanggal</button>
-            <span class="text-muted small">Lumpsum default Rp400.000 untuk jarak tercatat di atas 80 km; satu kali per tanggal, bisa disesuaikan Finance.</span>
+            <span class="text-muted small">Jarak dari batas kota (km), default lumpsum Rp400.000 untuk jarak di atas 80 km (sekali per tanggal). Finance dapat mengoreksi jarak dan nominal.</span>
         </div>
 
         <div class="invoice-table-wrap">
@@ -1507,7 +1512,15 @@
                                 </td>
 
                                 <td class="center-col">
-                                    <span>@DistanceDisplay(item.DistanceKm)</span>
+                                    @if (Model.CanFinanceEdit && !item.IsDeleted)
+                                    {
+                                        <input type="number" name="distanceKm" form="spbu-edit-@i" value="@MoneyInputValue(item.DistanceKm)" min="0" max="40000" step="0.01" required class="form-control form-control-sm" style="min-width:95px" aria-label="Jarak dari batas kota (km)" />
+                                        <small class="text-muted">KM</small>
+                                    }
+                                    else
+                                    {
+                                        <span>@DistanceDisplay(item.DistanceKm)</span>
+                                    }
                                     <div class="small @(item.LumpsumEligible ? "text-success" : "text-muted")">
                                         @(item.LumpsumEligible ? "Eligible lumpsum" : "Non-lumpsum")
                                     </div>
@@ -1543,7 +1556,15 @@
                                     }
                                     else
                                     {
-                                        <span>Rp @item.AuditFee.ToString("N0")</span>
+                                        @if (Model.CanFinanceEdit && !item.IsDeleted)
+                                        {
+                                            <input type="number" name="auditFee" form="spbu-edit-@i" value="@MoneyInputValue(item.AuditFee)" min="0" max="100000000" step="0.01" required class="form-control form-control-sm" style="min-width:105px" aria-label="Audit fee" />
+                                        }
+                                        else
+                                        {
+
+                                            <span>Rp @item.AuditFee.ToString("N0")</span>
+                                        }
                                     }
                                 </td>
 
@@ -1561,7 +1582,21 @@
                                     }
                                     else
                                     {
-                                        <span>Rp @item.Lumpsum.ToString("N0")</span>
+                                        @if (Model.CanFinanceEdit && !item.IsDeleted)
+                                        {
+                                            <div class="d-flex flex-column gap-1" style="min-width:125px">
+                                                <select name="lumpsumMode" form="spbu-edit-@i" class="form-select form-select-sm js-lumpsum-mode" data-amount-id="lumpsum-@i" aria-label="Jenis lumpsum">
+                                                    <option value="ZERO" selected="@(item.Lumpsum <= 0m)">0</option>
+                                                    <option value="LUMPSUM" selected="@(item.Lumpsum > 0m)">Lumpsum</option>
+                                                </select>
+                                                <input id="lumpsum-@i" type="number" name="lumpsumFee" form="spbu-edit-@i" value="@MoneyInputValue(item.Lumpsum)" min="0" max="100000000" step="0.01" required class="form-control form-control-sm" aria-label="Nominal lumpsum" />
+                                            </div>
+                                        }
+                                        else
+                                        {
+
+                                            <span>Rp @item.Lumpsum.ToString("N0")</span>
+                                        }
                                     }
                                 </td>
 
@@ -1574,18 +1609,18 @@
                                         }
                                         else
                                         {
-                                            <form method="post" asp-action="UpdateInvoiceItem" asp-route-id="@Model.Id" class="d-flex gap-1 mb-1">
-                                                @Html.AntiForgeryToken()
-                                                <input type="hidden" name="detailId" value="@item.TrxInvoiceDetailId" />
-                                                <input type="number" name="auditFee" value="@MoneyInputValue(item.AuditFee)" min="0" step="1000" class="form-control form-control-sm" style="width:90px" title="Audit Fee" required />
-                                                <input type="number" name="lumpsumFee" value="@MoneyInputValue(item.Lumpsum)" min="0" step="1000" class="form-control form-control-sm" style="width:95px" title="Lumpsum" required />
-                                                <button type="submit" class="btn btn-sm btn-outline-primary">Simpan</button>
-                                            </form>
-                                            <form method="post" asp-action="DeleteInvoiceItem" asp-route-id="@Model.Id" onsubmit="return confirm('Hapus item SPBU dari tagihan?');">
-                                                @Html.AntiForgeryToken()
-                                                <input type="hidden" name="detailId" value="@item.TrxInvoiceDetailId" />
-                                                <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
-                                            </form>
+                                            <div class="d-flex flex-column gap-1 align-items-stretch" style="min-width:86px">
+                                                <form id="spbu-edit-@i" method="post" asp-action="UpdateInvoiceItem" asp-route-id="@Model.Id" class="js-finance-edit m-0">
+                                                    @Html.AntiForgeryToken()
+                                                    <input type="hidden" name="detailId" value="@item.TrxInvoiceDetailId" />
+                                                    <button type="submit" class="btn btn-sm btn-outline-primary w-100">Simpan</button>
+                                                </form>
+                                                <form method="post" asp-action="DeleteInvoiceItem" asp-route-id="@Model.Id" class="js-finance-edit m-0" onsubmit="return confirm('Hapus item SPBU dari tagihan?');">
+                                                    @Html.AntiForgeryToken()
+                                                    <input type="hidden" name="detailId" value="@item.TrxInvoiceDetailId" />
+                                                    <button type="submit" class="btn btn-sm btn-outline-danger w-100">Delete</button>
+                                                </form>
+                                            </div>
                                         }
                                     }
                                     else
@@ -1922,10 +1957,10 @@
                         </div>
                     </div>
 
-                    @if (Model.CanCurrentUserApprove)
+                    @if (Model.CanCurrentUserApprove || Model.CanFinanceEdit)
                     {
                         <div class="approval-wait">
-                            Approval Level @Model.CurrentApprovalLevel - giliran Anda
+                            @(Model.CanFinanceEdit ? "Review Finance - giliran Anda" : $"Approval Level {Model.CurrentApprovalLevel} - giliran Anda")
                         </div>
 
                         <div class="finance-decision-card">
@@ -1933,7 +1968,7 @@
                                 <div>
                                     <div class="decision-title">Keputusan Approval</div>
                                     <div class="decision-subtitle">
-                                        Anda adalah approver fixed user yang aktif pada level ini. Nilai invoice otomatis dan hanya dapat disetujui atau ditolak.
+                                        @(Model.CanFinanceEdit ? "Finance dapat mengedit rincian, menyetujui, atau mengembalikan invoice untuk revisi Auditor." : "Anda adalah approver fixed user yang aktif pada level ini.")
                                     </div>
                                 </div>
 
@@ -1948,14 +1983,14 @@
                                       name="RejectionReason"
                                       class="finance-reject-textarea"
                                       rows="4"
-                                      placeholder="Isi alasan jika invoice ditolak.">@Model.RejectionReason</textarea>
+                                      placeholder="Isi alasan jika invoice ditolak."></textarea>
                         </div>
                     }
                     else
                     {
                         <div class="approval-wait">
-                            Menunggu approval level @Model.CurrentApprovalLevel
-                            @if (!string.IsNullOrWhiteSpace(Model.CurrentApproverName))
+                            @(Model.FinanceDecisionPending ? "Menunggu keputusan Finance" : $"Menunggu approval level {Model.CurrentApprovalLevel}")
+                            @if (!Model.FinanceDecisionPending && !string.IsNullOrWhiteSpace(Model.CurrentApproverName))
                             {
                                 <span>oleh <strong>@Model.CurrentApproverName</strong></span>
                             }
@@ -2031,13 +2066,13 @@
     </div>
 </div>
 
-@if (isPendingApproval && Model.CanCurrentUserApprove)
+@if (isPendingApproval && (Model.CanCurrentUserApprove || Model.CanFinanceEdit))
 {
     <div class="bottom-action-bar">
         <button type="submit"
                 form="approvalForm"
                 formmethod="post"
-                formaction="@Url.Action("Reject", "Invoice", new { id = Model.Id })"
+                formaction="@(Model.CanFinanceEdit ? Url.Action("FinanceDecision", "Invoice", new { id = Model.Id, decision = "return" }) : Url.Action("Reject", "Invoice", new { id = Model.Id }))"
                 class="btn-reject"
                 onclick="return validateRejectReason();">
             Tidak Setuju
@@ -2046,7 +2081,7 @@
         <button type="submit"
                 form="approvalForm"
                 formmethod="post"
-                formaction="@Url.Action("Approve", "Invoice", new { id = Model.Id })"
+                formaction="@(Model.CanFinanceEdit ? Url.Action("FinanceDecision", "Invoice", new { id = Model.Id, decision = "approve" }) : Url.Action("Approve", "Invoice", new { id = Model.Id }))"
                 class="btn-approve"
                 onclick="return confirmApprove();">
             Setuju
@@ -2057,8 +2092,8 @@ else if (isPendingApproval)
 {
     <div class="bottom-action-bar">
         <div class="approval-wait mb-0">
-            Menunggu approver level @Model.CurrentApprovalLevel
-            @if (!string.IsNullOrWhiteSpace(Model.CurrentApproverName))
+            @(Model.FinanceDecisionPending ? "Menunggu keputusan Finance" : $"Menunggu approver level {Model.CurrentApprovalLevel}")
+            @if (!Model.FinanceDecisionPending && !string.IsNullOrWhiteSpace(Model.CurrentApproverName))
             {
                 <span>- @Model.CurrentApproverName</span>
             }
@@ -2094,98 +2129,141 @@ else if (isPendingApproval)
             });
         }
         document.getElementById('spbuDateFilter')?.addEventListener('change', filterSpbuRows);
+        document.addEventListener('DOMContentLoaded', function() {
+            const key = 'invoice-finance-scroll:' + location.pathname + location.search;
+            document.querySelectorAll('.js-lumpsum-mode').forEach(select => {
+                const amount = document.getElementById(select.dataset.amountId);
+                if (!amount) return;
+                function sync(change) {
+                    const zero = select.value === 'ZERO';
+                    if (zero) amount.value = '0';
+                    else if (change && Number(amount.value) <= 0) amount.value = '400000';
+                    amount.readOnly = zero;
+                    amount.min = zero ? '0' : '0.01';
+                }
+                sync(false);
+                select.addEventListener('change', () => sync(true));
+            });
+            document.querySelectorAll('form.js-finance-edit').forEach(form => {
+                form.addEventListener('submit', event => {
+                    if (event.defaultPrevented) return;
+                    try { sessionStorage.setItem(key, JSON.stringify({ y: window.scrollY, date: document.getElementById('spbuDateFilter')?.value || '', at: Date.now() })); } catch (_) { }
+                });
+            });
+            if (location.hash === '#expense-details' || location.hash === '#spbu-details') {
+                try {
+                    const saved = JSON.parse(sessionStorage.getItem(key) || 'null');
+                    sessionStorage.removeItem(key);
+                    if (saved && Date.now() - saved.at < 120000) {
+                        const filter = document.getElementById('spbuDateFilter');
+                        if (filter) { filter.value = saved.date; filterSpbuRows(); }
+                        requestAnimationFrame(() => window.scrollTo(0, saved.y));
+                    }
+                } catch (_) { }
+                const message = document.querySelector('.invoice-alert');
+                const section = document.getElementById(location.hash.slice(1));
+                if (message && section) {
+                    const notice = message.cloneNode(true);
+                    notice.classList.add('m-2');
+                    notice.setAttribute('role', 'status');
+                    section.prepend(notice);
+                }
+            }
+        });
     </script>
 }
 
-<div class="container-fluid px-4 mt-3">
+<div class="container-fluid px-4 mt-3" id="expense-details" style="scroll-margin-top:80px">
     <div class="card shadow-sm mb-3">
         <div class="card-header fw-bold">Rincian Expenses Auditor Berdasarkan Tanggal</div>
         @if (Model.ExpenseWarnings.Any())
         {
             <div class="alert alert-warning m-3">
                 <strong>@Model.ExpenseWarnings.Count warning:</strong>
-                <ul class="mb-0">@foreach (var warning in Model.ExpenseWarnings) {
-                    <li>@warning</li>
-                }
-            </ul>
-        </div>
-    }
-    @if (Model.CanFinanceEdit)
-    {
-        <p class="small text-muted px-3 pt-2">Finance dapat mengubah tanggal/nominal dan menghapus expense selama klaim UNDER_REVIEW sebelum approval. Batas: BPJS TK Rp36.800, BPJS Kes Rp35.000, Vehicle Rp35.000, Internet Rp100.000.</p>
-    }
-    <div class="card-body p-0">
-        <div class="table-responsive">
-            <table class="table table-striped table-sm mb-0 align-middle">
-                <thead><tr><th>Tanggal</th><th>Jenis</th><th>Keterangan</th><th class="text-end">Jumlah</th><th>Evidence</th><th>Action</th></tr></thead>
-                <tbody>
-                    @foreach (var expense in Model.ClaimExpenses)
+                <ul class="mb-0">
+                    @foreach (var warning in Model.ExpenseWarnings)
                     {
-                        <tr>
-                            <td>
-                                @if (Model.CanFinanceEdit)
-                                {
-                                    <input type="date" name="expenseDate" value="@expense.Date.ToString("yyyy-MM-dd")" form="edit-@expense.Id" class="form-control form-control-sm" required />
-                                }
-                                else
-                                {
-
-                                    @expense.Date.ToString("dd/MM/yyyy")
-                                }
-                            </td>
-                            <td>@expense.Type</td>
-                            <td>@expense.Description</td>
-                            <td class="text-end">
-                                @if (Model.CanFinanceEdit)
-                                {
-                                    <input type="number" name="amount" value="@MoneyInputValue(expense.Amount)" min="0" step="100" form="edit-@expense.Id" class="form-control form-control-sm" required />
-                                }
-                                else
-                                {
-
-                                    <span>Rp @expense.Amount.ToString("N0")</span>
-                                }
-                            </td>
-                            <td>
-                                @if (!string.IsNullOrWhiteSpace(expense.EvidencePath))
-                                {
-                                    <a href="@BuildAssetUrl(expense.EvidencePath)" target="_blank" rel="noopener noreferrer">Lihat Bukti</a>
-                                }
-                                else
-                                {
-
-                                    <span class="text-muted">-</span>
-                                }
-                            </td>
-                            <td>
-                                @if (Model.CanFinanceEdit)
-                                {
-                                    <form id="edit-@expense.Id" method="post" asp-action="UpdateClaimExpense" asp-route-id="@Model.Id" class="d-inline">
-                                        @Html.AntiForgeryToken()
-                                        <input type="hidden" name="expenseId" value="@expense.Id" />
-                                        <button type="submit" class="btn btn-sm btn-outline-primary">Simpan</button>
-                                    </form>
-                                    <form method="post" asp-action="DeleteClaimExpense" asp-route-id="@Model.Id" class="d-inline" onsubmit="return confirm('Hapus expense ini?');">
-                                        @Html.AntiForgeryToken()
-                                        <input type="hidden" name="expenseId" value="@expense.Id" />
-                                        <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
-                                    </form>
-                                }
-                                else
-                                {
-
-                                    <span>-</span>
-                                }
-                            </td>
-                        </tr>
+                        <li>@warning</li>
                     }
-                    @if (Model.ClaimExpenses.Count == 0)
-                    {
-                        <tr><td colspan="6" class="text-muted text-center">Tidak ada expense tambahan</td></tr>
-                    }
-                </tbody>
-            </table>
+                </ul>
+            </div>
+        }
+        @if (Model.CanFinanceEdit)
+        {
+            <p class="small text-muted px-3 pt-2">Finance dapat mengubah tanggal/nominal dan menghapus expense selama klaim UNDER_REVIEW sebelum approval. Batas: BPJS TK Rp36.800, BPJS Kes Rp35.000, Vehicle Rp35.000, Internet Rp100.000.</p>
+        }
+        <div class="card-body p-0">
+            <div class="table-responsive">
+                <table class="table table-striped table-sm mb-0 align-middle">
+                    <thead><tr><th>Tanggal</th><th>Jenis</th><th>Keterangan</th><th class="text-end">Jumlah</th><th>Evidence</th><th>Action</th></tr></thead>
+                    <tbody>
+                        @foreach (var expense in Model.ClaimExpenses)
+                        {
+                            <tr>
+                                <td>
+                                    @if (Model.CanFinanceEdit)
+                                    {
+                                        <input type="date" name="expenseDate" value="@expense.Date.ToString("yyyy-MM-dd")" form="edit-@expense.Id" class="form-control form-control-sm" required />
+                                    }
+                                    else
+                                    {
+
+                                        @expense.Date.ToString("dd/MM/yyyy")
+                                    }
+                                </td>
+                                <td>@expense.Type</td>
+                                <td>@expense.Description</td>
+                                <td class="text-end">
+                                    @if (Model.CanFinanceEdit)
+                                    {
+                                        <input type="number" name="amount" value="@MoneyInputValue(expense.Amount)" min="0" step="0.01" max="100000000" form="edit-@expense.Id" class="form-control form-control-sm" required />
+                                    }
+                                    else
+                                    {
+
+                                        <span>Rp @expense.Amount.ToString("N0")</span>
+                                    }
+                                </td>
+                                <td>
+                                    @if (!string.IsNullOrWhiteSpace(expense.EvidencePath))
+                                    {
+                                        <a href="@BuildAssetUrl(expense.EvidencePath)" target="_blank" rel="noopener noreferrer">Lihat Bukti</a>
+                                    }
+                                    else
+                                    {
+
+                                        <span class="text-muted">-</span>
+                                    }
+                                </td>
+                                <td>
+                                    @if (Model.CanFinanceEdit)
+                                    {
+                                        <form id="edit-@expense.Id" method="post" asp-action="UpdateClaimExpense" asp-route-id="@Model.Id" class="d-inline js-finance-edit">
+                                            @Html.AntiForgeryToken()
+                                            <input type="hidden" name="expenseId" value="@expense.Id" />
+                                            <button type="submit" class="btn btn-sm btn-outline-primary">Simpan</button>
+                                        </form>
+                                        <form method="post" asp-action="DeleteClaimExpense" asp-route-id="@Model.Id" class="d-inline js-finance-edit" onsubmit="return confirm('Hapus expense ini?');">
+                                            @Html.AntiForgeryToken()
+                                            <input type="hidden" name="expenseId" value="@expense.Id" />
+                                            <button type="submit" class="btn btn-sm btn-outline-danger">Delete</button>
+                                        </form>
+                                    }
+                                    else
+                                    {
+
+                                        <span>-</span>
+                                    }
+                                </td>
+                            </tr>
+                        }
+                        @if (Model.ClaimExpenses.Count == 0)
+                        {
+                            <tr><td colspan="6" class="text-muted text-center">Tidak ada expense tambahan</td></tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
         </div>
     </div>
-</div>
 </div>

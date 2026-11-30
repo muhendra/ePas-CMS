@@ -183,6 +183,8 @@
     <div class="alert alert-danger">@TempData["Error"]</div>
 }
 
+@await Html.PartialAsync("_ImportUploadIssuesModal")
+
 <form asp-controller="RegularAuditImport"
       asp-action="UploadBasicOperational"
       method="post"

@@ -1,8 +1,10 @@
 ﻿using System.Globalization;
 using System.Text;
+using System.Text.Json;
 using Dapper;
 using e_Pas_CMS.Data;
 using e_Pas_CMS.Models;
+using e_Pas_CMS.ViewModels;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -70,6 +72,9 @@ public class RegularAuditImportController : Controller
         var currentUser = User.Identity?.Name ?? "SYSTEM";
         var nowWithoutTimeZone = DateTime.SpecifyKind(DateTime.Now, DateTimeKind.Unspecified);
         var nowUtc = DateTime.UtcNow;
+        // Tracks candidate invoices and their source CSV rows. Used only for
+        // actionable diagnostics after an aborted DB transaction is rolled back.
+        var invoiceAttempts = new List<InvoiceCreationAttempt>();
 
         _context.Database.SetCommandTimeout(TimeSpan.FromSeconds(600));
 
@@ -117,20 +122,45 @@ public class RegularAuditImportController : Controller
                 }
             }
 
-            var duplicateAuditIdsInCsv = validRows
-                .Select(x => NullIfEmpty(x.TrxAuditId))
-                .Where(x => !string.IsNullOrWhiteSpace(x))
-                .Select(x => x!)
-                .GroupBy(x => x, StringComparer.OrdinalIgnoreCase)
+            var duplicateAuditGroups = validRows
+                .Where(x => !string.IsNullOrWhiteSpace(x.TrxAuditId))
+                .GroupBy(x => x.TrxAuditId.Trim(), StringComparer.OrdinalIgnoreCase)
                 .Where(g => g.Count() > 1)
-                .Select(g => g.Key)
                 .ToList();
 
-            if (duplicateAuditIdsInCsv.Count > 0)
+            if (duplicateAuditGroups.Count > 0)
             {
-                throw new InvalidOperationException(
-                    $"CSV memiliki trx_audit_id duplikat: {string.Join(", ", duplicateAuditIdsInCsv.Take(10))}.");
+                var issues = duplicateAuditGroups.SelectMany(g => g.Select(row => new ImportUploadIssue
+                {
+                    RowNumber = row.CsvRowNumber,
+                    SpbuNo = row.SpbuNo,
+                    AuditDate = row.AuditDate?.ToString("dd/MM/yyyy") ?? "-",
+                    InvoiceNo = "- (belum dibuat)",
+                    ExistingStatus = "CSV DUPLIKAT",
+                    Reason = $"ID audit sumber {g.Key} muncul pada baris " +
+                        string.Join(", ", g.Select(x => x.CsvRowNumber).OrderBy(x => x)) +
+                        ". Gunakan satu record per ID audit sumber."
+                })).ToList();
+                throw new UploadValidationException(
+                    $"Upload dibatalkan: ditemukan {duplicateAuditGroups.Count} kelompok ID audit duplikat pada CSV.",
+                    issues);
             }
+
+            var duplicateFallbackGroups = validRows
+                .GroupBy(x => $"{x.SpbuNo.Trim().ToUpperInvariant()}|{x.AuditDate!.Value:yyyyMMdd}|{(string.IsNullOrWhiteSpace(x.AuditLevel) ? "-" : x.AuditLevel.Trim().ToUpperInvariant())}")
+                .Where(g => g.Count() > 1 && g.Any(x => string.IsNullOrWhiteSpace(x.TrxAuditId)))
+                .ToList();
+            if (duplicateFallbackGroups.Count > 0)
+                throw new UploadValidationException("Upload dibatalkan: ditemukan data audit duplikat/ambigu (SPBU, tanggal, level).",
+                    duplicateFallbackGroups.SelectMany(g => g.Select(row => new ImportUploadIssue
+                    {
+                        RowNumber = row.CsvRowNumber,
+                        SpbuNo = row.SpbuNo,
+                        AuditDate = row.AuditDate!.Value.ToString("dd/MM/yyyy"),
+                        InvoiceNo = "-",
+                        ExistingStatus = "CSV DUPLIKAT",
+                        Reason = "Baris konflik: " + string.Join(", ", g.Select(x => x.CsvRowNumber)) + ". Isi ID audit unik atau hapus baris duplikat."
+                    })));
 
             // =========================================================
             // PRELOAD MASTER / EXISTING DATA - OUTSIDE WRITE TRANSACTION
@@ -324,12 +354,19 @@ public class RegularAuditImportController : Controller
                     if (existing.audit_execution_time.HasValue &&
                         existing.audit_execution_time.Value.Date != row.AuditDate!.Value.Date)
                     {
-                        throw new InvalidOperationException(
-                            $"SPBU {spbuNo}: audit_date CSV {row.AuditDate.Value:dd/MM/yyyy} " +
-                            $"berbeda dari tanggal audit tersimpan {existing.audit_execution_time.Value:dd/MM/yyyy} " +
-                            $"(audit ID {existing.id}). Mode KEEP tidak mengubah tanggal lama. " +
-                            "Periksa invoice terkait dan koreksi data lama sebelum upload ulang; " +
-                            "jangan langsung REPLACE jika sudah terhubung ke invoice.");
+                        throw new UploadValidationException(
+                            "Upload dibatalkan: tanggal audit CSV berbeda dengan data lama pada mode KEEP.",
+                            new[] { new ImportUploadIssue
+                            {
+                                RowNumber = row.CsvRowNumber,
+                                SpbuNo = spbuNo,
+                                AuditDate = row.AuditDate.Value.ToString("dd/MM/yyyy"),
+                                InvoiceNo = "- (invoice belum dibuat)",
+                                ExistingStatus = existing.status ?? "-",
+                                Reason = $"Tanggal tersimpan {existing.audit_execution_time.Value:dd/MM/yyyy} " +
+                                    $"(audit {existing.id}) berbeda dari CSV. Mode KEEP tidak mengubah data lama; " +
+                                    "periksa relasi invoice sebelum memilih REPLACE."
+                            } });
                     }
 
                     row.SkipImport = true;
@@ -780,13 +817,13 @@ public class RegularAuditImportController : Controller
                 // ikut diseed. Ini mencegah hasil import lama sukses tetapi tidak
                 // pernah muncul sebagai invoice claimable.
                 var invoiceSeedItems = auditRows
-                    .Select(x => new InvoiceSeedItem(x.Audit, x.SpbuNo))
+                    .Select(x => new InvoiceSeedItem(x.Audit, x.SpbuNo, x.Row.CsvRowNumber))
                     .ToList();
 
                 invoiceSeedItems.AddRange(
                     validRows
                         .Where(x => x.SkipImport && x.ExistingAudit != null)
-                        .Select(x => new InvoiceSeedItem(x.ExistingAudit!, x.SpbuNo.Trim())));
+                        .Select(x => new InvoiceSeedItem(x.ExistingAudit!, x.SpbuNo.Trim(), x.CsvRowNumber)));
 
                 await SeedGroupedInvoicesAsync(
                     invoiceSeedItems,
@@ -794,7 +831,8 @@ public class RegularAuditImportController : Controller
                     fixedApprovers,
                     invoicePeriodStartDate,
                     currentUser,
-                    nowUtc);
+                    nowUtc,
+                    invoiceAttempts);
 
                 await SaveStageAsync("MOBILE-INVOICE");
                 await dbTransaction.CommitAsync();
@@ -804,6 +842,12 @@ public class RegularAuditImportController : Controller
                 TempData["Success"] =
                     $"Upload {importLabel} berhasil. New={created}, Replaced={replaced}, Kept={kept}, FullDetail={fullRows}, SkippedInvalid={skipped}.";
 
+                var existingRows = validRows.Where(x => x.ExistingAudit != null).ToList();
+                if (existingRows.Count > 0)
+                {
+                    TempData["ImportDuplicateWarning"] = $"{existingRows.Count} baris sudah ada di database. " +
+                        (replaceExisting ? "Mode REPLACE: data diproses sesuai aturan penggantian." : "Mode KEEP: data lama dipertahankan.");
+                }
                 return RedirectToAction("Index", redirectController);
             }
             catch
@@ -815,7 +859,38 @@ public class RegularAuditImportController : Controller
         catch (Exception ex)
         {
             _logger.LogError(ex, "{AuditType} CSV import failed for {FileName}", importLabel, file.FileName);
-            TempData["Error"] = $"Upload {importLabel} gagal: {GetImportError(ex)}";
+
+            if (ex is UploadValidationException validation)
+            {
+                SetUploadIssues(validation.Message, validation.Issues);
+            }
+            else if (FindPostgresException(ex) is { } pg)
+            {
+                if (pg.SqlState == PostgresErrorCodes.UniqueViolation &&
+                    pg.ConstraintName == "trx_invoice_invoice_no_key")
+                {
+                    // Query after rollback; the transaction's failed command can no
+                    // longer be queried. Do not depend on PostgresException.Detail,
+                    // which may be redacted in production for security reasons.
+                    var issues = await ResolveInvoiceNumberConflictAsync(invoiceAttempts);
+                    SetUploadIssues(
+                        "Upload dibatalkan: nomor invoice sudah pernah digunakan. " +
+                        "Lihat nomor invoice, baris CSV, SPBU, dan alasan pada popup.", issues);
+                }
+                else
+                {
+                    TempData["Error"] = pg.SqlState == PostgresErrorCodes.UniqueViolation
+                        ? "Upload dibatalkan karena ada data unik yang sudah tersimpan. " +
+                          "Hubungi administrator untuk memeriksa data duplikat."
+                        : "Upload gagal karena kendala database. Hubungi administrator dengan log upload terkait.";
+                }
+            }
+            else
+            {
+                TempData["Error"] = ex is InvalidOperationException
+                    ? $"Upload {importLabel} gagal: {GetImportError(ex)}"
+                    : "Upload gagal karena kendala sistem. Hubungi administrator dan informasikan waktu upload.";
+            }
             return RedirectToAction("Index", redirectController);
         }
     }
@@ -1169,6 +1244,83 @@ public class RegularAuditImportController : Controller
         return current.Message;
     }
 
+    private void SetUploadIssues(string message, IEnumerable<ImportUploadIssue> issues)
+    {
+        var collected = issues.ToList();
+        TempData["Error"] = message;
+        TempData["ImportIssuesJson"] = JsonSerializer.Serialize(collected.Take(12).ToList());
+        TempData["ImportIssueCount"] = collected.Count;
+    }
+
+    private static PostgresException? FindPostgresException(Exception error)
+    {
+        for (Exception? current = error; current != null; current = current.InnerException)
+            if (current is PostgresException pg)
+                return pg;
+        return null;
+    }
+
+    private async Task<List<ImportUploadIssue>> ResolveInvoiceNumberConflictAsync(
+        IReadOnlyList<InvoiceCreationAttempt> attempts)
+    {
+        var numbers = attempts.Select(x => x.InvoiceNo).Distinct(StringComparer.Ordinal).ToArray();
+        var existing = new Dictionary<string, string>(StringComparer.Ordinal);
+        try
+        {
+            if (numbers.Length > 0)
+            {
+                var matches = await _context.TrxInvoices.AsNoTracking()
+                    .Where(x => numbers.Contains(x.InvoiceNo))
+                    .Select(x => new { x.InvoiceNo, x.Status })
+                    .ToListAsync();
+                existing = matches.ToDictionary(x => x.InvoiceNo,
+                    x => x.Status ?? "-", StringComparer.Ordinal);
+            }
+        }
+        catch (Exception lookupEx)
+        {
+            _logger.LogWarning(lookupEx, "Unable to resolve invoice number conflict after rollback");
+        }
+
+        var conflicted = attempts.Where(x => existing.ContainsKey(x.InvoiceNo)).ToList();
+        if (conflicted.Count == 0)
+        {
+            // A concurrent insert, a collision removed between rollback and lookup,
+            // or an older writer outside our numbering lock may be responsible.
+            conflicted = attempts.TakeLast(1).ToList();
+        }
+        if (conflicted.Count == 0)
+        {
+            return new List<ImportUploadIssue>
+            {
+                new()
+                {
+                    RowNumber = 0,
+                    SpbuNo = "-",
+                    AuditDate = "-",
+                    InvoiceNo = "Belum teridentifikasi",
+                    ExistingStatus = "Konflik database",
+                    Reason = "Nomor invoice duplikat ditolak PostgreSQL sebelum konteks nomor " +
+                             "tercatat. Periksa log backend dan riwayat upload."
+                }
+            };
+        }
+
+        return conflicted.SelectMany(attempt => attempt.Issues.Select(row => new ImportUploadIssue
+        {
+            RowNumber = row.RowNumber,
+            SpbuNo = row.SpbuNo,
+            AuditDate = row.AuditDate,
+            InvoiceNo = attempt.InvoiceNo,
+            ExistingStatus = existing.TryGetValue(attempt.InvoiceNo, out var status) ? status : "Tidak diketahui",
+            Reason = existing.ContainsKey(attempt.InvoiceNo)
+                ? "Nomor invoice ini sudah ada di database. Sistem harus membuat nomor urut berbeda; " +
+                  "tidak ada data CSV yang tersimpan dari upload gagal ini."
+                : "PostgreSQL menolak nomor invoice sebagai duplikat, tetapi record pemilik nomor " +
+                  "belum dapat ditemukan. Periksa upload bersamaan atau generator nomor invoice."
+        })).ToList();
+    }
+
     // =============================================================
     // FINANCE
     // =============================================================
@@ -1225,7 +1377,7 @@ public class RegularAuditImportController : Controller
         return (periodStartUtc, periodEndUtc);
     }
 
-    private sealed record InvoiceSeedItem(trx_audit Audit, string SpbuNo);
+    private sealed record InvoiceSeedItem(trx_audit Audit, string SpbuNo, int CsvRowNumber);
     private sealed record FixedApproverInfo(string Id, string Username);
 
     private async Task<List<FixedApproverInfo>> GetFixedInvoiceApproversAsync()
@@ -1264,7 +1416,8 @@ public class RegularAuditImportController : Controller
         IReadOnlyList<FixedApproverInfo> fixedApprovers,
         int invoicePeriodStartDate,
         string currentUser,
-        DateTime nowUtc)
+        DateTime nowUtc,
+        List<InvoiceCreationAttempt> invoiceAttempts)
     {
         nowUtc = ToUtc(nowUtc);
 
@@ -1357,48 +1510,88 @@ public class RegularAuditImportController : Controller
 
             if (invoice == null && samePeriodInvoices.Count > 0)
             {
-                throw new InvalidOperationException(
-                    $"Invoice auditor {auditor.username} periode {periodStart:dd/MM/yyyy} - {periodEnd:dd/MM/yyyy} " +
-                    "sudah masuk proses claim/approval. Audit terlambat tidak ditambahkan agar nilai invoice yang sedang diproses tidak berubah.");
+                var activeInvoice = samePeriodInvoices.First();
+                throw new UploadValidationException(
+                    "Upload dibatalkan: invoice periode yang sama sudah dalam proses klaim atau approval.",
+                    group.Select(x => new ImportUploadIssue
+                    {
+                        RowNumber = x.Seed.CsvRowNumber,
+                        SpbuNo = x.Seed.SpbuNo,
+                        AuditDate = x.AuditDate.ToString("dd/MM/yyyy"),
+                        InvoiceNo = activeInvoice.InvoiceNo,
+                        ExistingStatus = activeInvoice.Status,
+                        Reason = $"Invoice auditor {auditor.username} periode " +
+                            $"{periodStart:dd/MM/yyyy} - {periodEnd:dd/MM/yyyy} sudah {activeInvoice.Status}. " +
+                            "Audit baru tidak boleh ditambahkan tanpa revisi klaim yang disetujui."
+                    }).ToList());
             }
 
             if (invoice == null)
             {
                 var firstAuditDate = group.Min(x => x.AuditDate);
                 var invoiceId = Guid.NewGuid().ToString();
-                // Sequential invoice number per employee/year; serialized per employee by PostgreSQL
-                // transaction advisory lock to prevent two concurrent imports from sharing a number.
+                // Serialize numbering by the printed employee code + year,
+                // NOT the database user ID. Different users may share the same
+                // 3-digit code, while invoice_no is globally unique.
                 var codeDigits = new string((auditor.auditor_code ?? "").Where(char.IsDigit).ToArray());
                 if (codeDigits.Length == 0)
                     throw new InvalidOperationException(
                         $"Auditor {auditor.username} belum memiliki auditor_code numerik untuk nomor invoice.");
                 var employeeCode = codeDigits.PadLeft(3, '0');
                 employeeCode = employeeCode[^3..];
-                var sequenceLockKey = $"invoice:{auditor.id}:{periodStart.Year}";
+                var sequenceLockKey = $"invoice:code:{employeeCode}:{periodStart.Year}";
                 await _context.Database.ExecuteSqlInterpolatedAsync(
                     $"SELECT pg_advisory_xact_lock(hashtext({sequenceLockKey}));");
+
                 var invoicePrefix = $"INV/{employeeCode}-";
                 var invoiceSuffix = $"/{periodStart.Year}";
                 var existingNumbers = await _context.TrxInvoices.AsNoTracking()
-                    .Where(x => x.AppUserId == auditor.id &&
-                        x.InvoiceNo.StartsWith(invoicePrefix) && x.InvoiceNo.EndsWith(invoiceSuffix))
-                    .Select(x => x.InvoiceNo).ToListAsync();
-                // Newly added invoices in the same import have not been flushed yet.
+                    .Where(x => x.InvoiceNo.StartsWith(invoicePrefix) &&
+                                x.InvoiceNo.EndsWith(invoiceSuffix))
+                    .Select(x => x.InvoiceNo)
+                    .ToListAsync();
                 var pendingNumbers = _context.TrxInvoices.Local
-                    .Where(x => x.AppUserId == auditor.id &&
-                        x.InvoiceNo.StartsWith(invoicePrefix) && x.InvoiceNo.EndsWith(invoiceSuffix))
+                    .Where(x => x.InvoiceNo.StartsWith(invoicePrefix) &&
+                                x.InvoiceNo.EndsWith(invoiceSuffix))
                     .Select(x => x.InvoiceNo);
-                var sequence = existingNumbers.Concat(pendingNumbers).Select(n =>
+
+                // After "INV/123-", the remaining text is "001/MULTI/2026".
+                // The separator after the sequence is '/', NOT '-'.
+                static int ParseSequence(string invoiceNumber, string prefix)
                 {
-                    var rest = n.Substring(invoicePrefix.Length);
-                    return rest.Length >= 4 && rest[3] == '-' && int.TryParse(rest[..3], out var v)
-                        ? v : 0;
-                }).DefaultIfEmpty(0).Max() + 1;
-                if (sequence > 999)
-                    throw new InvalidOperationException($"Nomor invoice {auditor.username} sudah melebihi 999 pada {periodStart.Year}.");
-                var spbuSegment = group.Select(x => x.Seed.SpbuNo).Distinct().Count() == 1
-                    ? group.First().Seed.SpbuNo : "MULTI";
-                var invoiceNo = $"INV/{employeeCode}-{sequence:000}/{spbuSegment}/{periodStart.Year}";
+                    var rest = invoiceNumber[prefix.Length..];
+                    var separator = rest.IndexOf('/');
+                    if (separator != 3) return 0;
+                    return int.TryParse(rest[..separator], out var parsed) &&
+                           parsed is >= 1 and <= 999 ? parsed : 0;
+                }
+
+                var sequence = existingNumbers.Concat(pendingNumbers)
+                    .Select(number => ParseSequence(number, invoicePrefix))
+                    .DefaultIfEmpty(0).Max() + 1;
+                const string spbuSegment = "SPBU";
+                string invoiceNo;
+                while (true)
+                {
+                    if (sequence > 999)
+                        throw new InvalidOperationException(
+                            $"Nomor invoice untuk kode auditor {employeeCode} sudah mencapai batas 999 pada {periodStart.Year}.");
+                    invoiceNo = $"INV/{employeeCode}-{sequence:000}/{spbuSegment}/{periodStart.Year}";
+                    var alreadyUsed = _context.TrxInvoices.Local.Any(x => x.InvoiceNo == invoiceNo) ||
+                        await _context.TrxInvoices.AsNoTracking().AnyAsync(x => x.InvoiceNo == invoiceNo);
+                    if (!alreadyUsed) break;
+                    sequence++;
+                }
+
+                invoiceAttempts.Add(new InvoiceCreationAttempt(
+                    invoiceNo,
+                    group.Select(x => new ImportUploadIssue
+                    {
+                        RowNumber = x.Seed.CsvRowNumber,
+                        SpbuNo = x.Seed.SpbuNo,
+                        AuditDate = x.AuditDate.ToString("dd/MM/yyyy"),
+                        InvoiceNo = invoiceNo
+                    }).ToList()));
 
                 invoice = new TrxInvoice
                 {
@@ -1596,6 +1789,7 @@ public class RegularAuditImportController : Controller
 
             var row = new RegularAuditImportRow
             {
+                CsvRowNumber = r + 1,
                 RawValues = raw,
 
                 // Support legacy Basic Operational export without requiring
@@ -1657,7 +1851,7 @@ public class RegularAuditImportController : Controller
                 VerifierName = Get("verifier_name", "verifikator"),
                 AuditMomIntro = Get("audit_mom_intro"),
                 AuditMomFinal = Get("audit_mom_final", "berita_acara"),
-                KmRange = ParseDecimal(Get("km_range")),
+                KmRange = ParseDecimal(Get("km_range", "Jarak dari batas kota", "Jarak (KM)", "Distance KM")),
 
                 MasterQuestionerChecklistId = Get("master_questioner_checklist_id"),
                 MasterQuestionerVersion = ParseInt(Get("master_questioner_version", "questionnaire_version")),
@@ -1963,6 +2157,16 @@ public class RegularAuditImportController : Controller
     // PRIVATE TYPES
     // =============================================================
 
+    private sealed record InvoiceCreationAttempt(string InvoiceNo, List<ImportUploadIssue> Issues);
+
+    private sealed class UploadValidationException : Exception
+    {
+        public IReadOnlyList<ImportUploadIssue> Issues { get; }
+
+        public UploadValidationException(string message, IEnumerable<ImportUploadIssue> issues)
+            : base(message) => Issues = issues.ToList();
+    }
+
     private sealed class AuditImportContext
     {
         public RegularAuditImportRow Row { get; set; } = null!;
@@ -2037,6 +2241,7 @@ public class RegularAuditImportController : Controller
 
     private sealed class RegularAuditImportRow
     {
+        public int CsvRowNumber { get; set; }
         public Dictionary<string, string> RawValues { get; set; } = new(StringComparer.OrdinalIgnoreCase);
         public HashSet<string> FixedNormalizedHeaders { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 
