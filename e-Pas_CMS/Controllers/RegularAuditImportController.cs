@@ -38,12 +38,12 @@ public class RegularAuditImportController : Controller
 
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public Task<IActionResult> Upload(IFormFile file, string importMode = "KEEP") =>
+    public Task<IActionResult> Upload(IFormFile file, string importMode = "REPLACE") =>
         UploadInternal(file, "Regular Audit", "AuditReport", importMode);
 
     [HttpPost]
     [ValidateAntiForgeryToken]
-    public Task<IActionResult> UploadBasicOperational(IFormFile file, string importMode = "KEEP") =>
+    public Task<IActionResult> UploadBasicOperational(IFormFile file, string importMode = "REPLACE") =>
         UploadInternal(file, "Basic Operational", "BasicOperationalReport", importMode);
 
     private async Task<IActionResult> UploadInternal(
@@ -115,6 +115,8 @@ public class RegularAuditImportController : Controller
 
             foreach (var row in validRows)
             {
+                if (row.KmRange is < 0m or > 40000m)
+                    throw new InvalidOperationException($"Jarak CSV tidak valid pada SPBU {row.SpbuNo}.");
                 if (!string.IsNullOrWhiteSpace(row.TrxAuditId) && row.TrxAuditId.Trim().Length > 50)
                 {
                     throw new InvalidOperationException(
@@ -163,8 +165,12 @@ public class RegularAuditImportController : Controller
                     })));
 
             // =========================================================
-            // PRELOAD MASTER / EXISTING DATA - OUTSIDE WRITE TRANSACTION
+            // PRELOAD MASTER / EXISTING DATA - SERIALIZED IMPORT TRANSACTION
             // =========================================================
+
+            await using var dbTransaction = await _context.Database.BeginTransactionAsync();
+            await _context.Database.ExecuteSqlRawAsync("SET LOCAL lock_timeout = '30s';");
+            await _context.Database.ExecuteSqlRawAsync("SELECT pg_advisory_xact_lock(hashtext('epas:invoice-import:v2'));");
 
             var spbuNos = validRows
                 .Select(x => x.SpbuNo.Trim())
@@ -374,6 +380,10 @@ public class RegularAuditImportController : Controller
                 }
             }
 
+            if (validRows.Where(x => !x.SkipImport && x.ExistingAudit != null)
+                .GroupBy(x => x.ExistingAudit!.id).Any(g => g.Count() > 1))
+                throw new InvalidOperationException("Lebih dari satu baris CSV merujuk audit lama yang sama.");
+
             var existingAuditIds = existingAudits
                 .Select(x => x.id)
                 .Distinct()
@@ -398,8 +408,6 @@ public class RegularAuditImportController : Controller
                         .Select(x => x.TrxAuditId)
                         .ToListAsync(),
                     StringComparer.OrdinalIgnoreCase);
-
-            await using var dbTransaction = await _context.Database.BeginTransactionAsync();
 
             try
             {
@@ -478,6 +486,10 @@ public class RegularAuditImportController : Controller
                 // =====================================================
                 // STAGE 2 - AUDIT HEADER + SUMMARY
                 // =====================================================
+
+                var replacedAuditIds = validRows.Where(x => !x.SkipImport && x.ExistingAudit != null)
+                    .Select(x => x.ExistingAudit!.id).Distinct().ToList();
+                var affectedInvoiceIds = await DetachReplacedInvoiceDetailsAsync(replacedAuditIds);
 
                 var created = 0;
                 var replaced = 0;
@@ -607,7 +619,20 @@ public class RegularAuditImportController : Controller
                     audit.approval_date = row.ApprovalDate.HasValue
                         ? AsUnspecified(row.ApprovalDate.Value)
                         : sendDate;
-                    audit.km_range = row.KmRange ?? audit.km_range;
+                    if (row.KmRange is > 0m)
+                    {
+                        audit.km_range = row.KmRange.Value;
+                        audit.invoice_distance_source = "CSV";
+                    }
+                    else
+                    {
+                        // A zero from older CSV exports often means not measured.
+                        var road = string.IsNullOrWhiteSpace(audit.app_user_id) ? null :
+                            await _context.Database.SqlQuery<decimal?>($"SELECT public.epas_invoice_road_km({audit.app_user_id}, {spbu.id}) AS \"Value\"").SingleAsync();
+                        var measured = road ?? await InvoiceDistanceAsync(audit.app_user_id, spbu.id);
+                        audit.km_range = measured ?? 0m;
+                        audit.invoice_distance_source = road.HasValue ? "ROAD_MASTER" : measured.HasValue ? "BOUNDARY_ESTIMATE" : "MISSING";
+                    }
                     audit.updated_by = currentUser;
                     audit.updated_date = nowWithoutTimeZone;
 
@@ -825,6 +850,7 @@ public class RegularAuditImportController : Controller
                         .Where(x => x.SkipImport && x.ExistingAudit != null)
                         .Select(x => new InvoiceSeedItem(x.ExistingAudit!, x.SpbuNo.Trim(), x.CsvRowNumber)));
 
+                var newlySeededAuditIds = invoiceSeedItems.Where(x => !invoiceAuditIds.Contains(x.Audit.id)).Select(x => x.Audit.id).Distinct().ToList();
                 await SeedGroupedInvoicesAsync(
                     invoiceSeedItems,
                     invoiceAuditIds,
@@ -835,7 +861,25 @@ public class RegularAuditImportController : Controller
                     invoiceAttempts);
 
                 await SaveStageAsync("MOBILE-INVOICE");
+                var touchedInvoiceIds = await _context.TrxInvoiceDetails.AsNoTracking()
+                    .Where(x => newlySeededAuditIds.Contains(x.TrxAuditId) && x.Invoice.Status == "NOT_CLAIMED")
+                    .Select(x => x.TrxInvoiceId).Distinct().ToListAsync();
+                foreach (var touchedId in affectedInvoiceIds.Concat(touchedInvoiceIds).Distinct())
+                    await RecalculateDraftLumpsumAsync(touchedId, currentUser, nowUtc);
+                await SaveStageAsync("DRAFT-LUMPSUM");
+                // If a corrected auditor/date moves the last detail to another period,
+                // remove only the now-empty, never-claimed draft header and pending flow.
+                foreach (var oldId in affectedInvoiceIds)
+                {
+                    if (await _context.TrxInvoiceDetails.AnyAsync(x => x.TrxInvoiceId == oldId)) continue;
+                    var old = await _context.TrxInvoices.FirstAsync(x => x.Id == oldId);
+                    _context.TrxInvoiceApprovalFlows.RemoveRange(await _context.TrxInvoiceApprovalFlows
+                        .Where(x => x.TrxInvoiceId == oldId).ToListAsync());
+                    _context.TrxInvoices.Remove(old);
+                }
+                await SaveStageAsync("EMPTY-INVOICE");
                 await dbTransaction.CommitAsync();
+                _logger.LogInformation("Invoice import committed: {Mode}, {Replaced} audits replaced, {User}", importMode, replaced, currentUser);
 
                 var fullRows = auditRows.Count(x => x.Row.HasChecklistPayload || x.Row.HasQqWideColumns);
 
@@ -1195,7 +1239,7 @@ public class RegularAuditImportController : Controller
 
     private static string NormalizeImportMode(string? importMode)
     {
-        var value = (importMode ?? "KEEP").Trim().ToUpperInvariant();
+        var value = (importMode ?? "REPLACE").Trim().ToUpperInvariant();
         return value == "REPLACE" ? "REPLACE" : "KEEP";
     }
 
@@ -1410,6 +1454,55 @@ public class RegularAuditImportController : Controller
             .ToList();
     }
 
+    private Task<decimal?> InvoiceDistanceAsync(string? auditorId, string spbuId) =>
+        string.IsNullOrWhiteSpace(auditorId) ? Task.FromResult<decimal?>(null) : _context.Database.SqlQuery<decimal?>($"SELECT public.epas_invoice_boundary_km({auditorId}, {spbuId}) AS \"Value\"").SingleAsync();
+
+    // Lock header before checking its state. Never alter a claim or its historical snapshots.
+    private async Task LockDraftInvoiceAsync(string invoiceId)
+    {
+        var status = await _context.Database.SqlQuery<string>($@"SELECT status AS ""Value"" FROM public.trx_invoice WHERE id = {invoiceId} FOR UPDATE").ToListAsync();
+        if (status.Count != 1 || status[0] != "NOT_CLAIMED" ||
+            await _context.TrxClaims.AnyAsync(x => x.trx_invoice_id == invoiceId) ||
+            await _context.TrxInvoiceApprovals.AnyAsync(x => x.TrxInvoiceId == invoiceId) ||
+            await _context.TrxInvoiceApprovalFlows.AnyAsync(x => x.TrxInvoiceId == invoiceId && (x.Status != "PENDING" || x.ActionDate != null)) ||
+            await _context.TrxInvoiceDetails.AnyAsync(x => x.TrxInvoiceId == invoiceId && (x.Status != "NOT_CLAIMED" || x.IsDeleted || x.TrxInvoiceApprovalDetails.Any())))
+            throw new InvalidOperationException($"Invoice {invoiceId} sudah diklaim/diubah. REPLACE dibatalkan agar riwayat tidak rusak.");
+    }
+
+    private async Task<List<string>> DetachReplacedInvoiceDetailsAsync(List<string> auditIds)
+    {
+        if (auditIds.Count == 0) return new List<string>();
+        var lines = await _context.TrxInvoiceDetails.Where(x => auditIds.Contains(x.TrxAuditId)).ToListAsync();
+        var invoiceIds = lines.Select(x => x.TrxInvoiceId).Distinct().OrderBy(x => x).ToList();
+        foreach (var id in invoiceIds) await LockDraftInvoiceAsync(id);
+        _context.TrxInvoiceDetails.RemoveRange(lines);
+        await SaveStageAsync("REPLACE-OLD-INVOICE-DETAIL");
+        return invoiceIds;
+    }
+
+    private async Task RecalculateDraftLumpsumAsync(string invoiceId, string user, DateTime nowUtc)
+    {
+        var lines = await (from d in _context.TrxInvoiceDetails
+                           join a in _context.trx_audits on d.TrxAuditId equals a.id
+                           where d.TrxInvoiceId == invoiceId && !d.IsDeleted
+                           select new { Detail = d, Date = a.audit_execution_time ?? a.created_date, a.km_range, a.status }).ToListAsync();
+        if (lines.Any(x => x.status == "DELETED"))
+            throw new InvalidOperationException($"Invoice {invoiceId} masih memiliki audit versi lama. Jalankan rekonsiliasi draft dahulu.");
+        foreach (var day in lines.GroupBy(x => x.Date.Date))
+        {
+            bool taken = false;
+            foreach (var line in day.OrderBy(x => x.Detail.TrxAuditId, StringComparer.Ordinal))
+            {
+                var fee = !taken && line.km_range > 80m ? 400000m : 0m;
+                if (fee > 0m) taken = true;
+                if (line.Detail.LumpsumFee == fee) continue;
+                line.Detail.LumpsumFee = fee;
+                line.Detail.UpdatedBy = user;
+                line.Detail.UpdatedDate = nowUtc;
+            }
+        }
+    }
+
     private async Task SeedGroupedInvoicesAsync(
         List<InvoiceSeedItem> seedItems,
         HashSet<string> invoiceAuditIds,
@@ -1499,31 +1592,19 @@ public class RegularAuditImportController : Controller
             var samePeriodInvoices = await _context.TrxInvoices
                 .Where(x =>
                     x.AppUserId == group.Key.AuditorId &&
-                    x.InvoicePeriodStart == periodStart &&
-                    x.InvoicePeriodEnd == periodEnd &&
+                    x.InvoicePeriodStart >= periodStart && x.InvoicePeriodStart < periodStart.AddDays(1) &&
+                    x.InvoicePeriodEnd >= periodEnd && x.InvoicePeriodEnd < periodEnd.AddDays(1) &&
                     x.Status != "DELETED")
                 .OrderBy(x => x.CreatedDate)
                 .ToListAsync();
 
-            var invoice = samePeriodInvoices
-                .FirstOrDefault(x => x.Status == "NOT_CLAIMED");
-
-            if (invoice == null && samePeriodInvoices.Count > 0)
+            if (samePeriodInvoices.Count > 1)
+                throw new InvalidOperationException($"Invoice duplikat auditor {auditor.username} periode {periodStart:dd/MM/yyyy}. Jalankan rekonsiliasi draft sebelum upload.");
+            var invoice = samePeriodInvoices.FirstOrDefault();
+            if (invoice != null)
             {
-                var activeInvoice = samePeriodInvoices.First();
-                throw new UploadValidationException(
-                    "Upload dibatalkan: invoice periode yang sama sudah dalam proses klaim atau approval.",
-                    group.Select(x => new ImportUploadIssue
-                    {
-                        RowNumber = x.Seed.CsvRowNumber,
-                        SpbuNo = x.Seed.SpbuNo,
-                        AuditDate = x.AuditDate.ToString("dd/MM/yyyy"),
-                        InvoiceNo = activeInvoice.InvoiceNo,
-                        ExistingStatus = activeInvoice.Status,
-                        Reason = $"Invoice auditor {auditor.username} periode " +
-                            $"{periodStart:dd/MM/yyyy} - {periodEnd:dd/MM/yyyy} sudah {activeInvoice.Status}. " +
-                            "Audit baru tidak boleh ditambahkan tanpa revisi klaim yang disetujui."
-                    }).ToList());
+                await LockDraftInvoiceAsync(invoice.Id);
+                await _context.Entry(invoice).ReloadAsync();
             }
 
             if (invoice == null)
@@ -1619,27 +1700,7 @@ public class RegularAuditImportController : Controller
                 currentUser,
                 nowUtc);
 
-            var existingDayStates = await (
-                from det in _context.TrxInvoiceDetails.AsNoTracking()
-                join aud in _context.trx_audits.AsNoTracking()
-                    on det.TrxAuditId equals aud.id
-                where det.TrxInvoiceId == invoice.Id
-                select new
-                {
-                    AuditDate = aud.audit_execution_time ?? aud.created_date,
-                    det.LumpsumFee,
-                    aud.km_range
-                })
-                .ToListAsync();
-
-            // Historical NULL lumpsum with an out-of-range audit is treated as
-            // already consuming the one-auto-lumpsum slot for that calendar day.
-            var daysWithLumpsum = existingDayStates
-                .Where(x =>
-                    (x.LumpsumFee ?? 0m) > 0m ||
-                    (!x.LumpsumFee.HasValue && x.km_range > 80m))
-                .Select(x => DateOnly.FromDateTime(x.AuditDate))
-                .ToHashSet();
+            var daysWithLumpsum = new HashSet<DateOnly>();
 
             foreach (var dayGroup in group
                          .OrderBy(x => x.AuditDate)

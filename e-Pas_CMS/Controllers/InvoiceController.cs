@@ -512,11 +512,25 @@ public class InvoiceController : Controller
                 CAST({newJson} AS jsonb), {user}, CURRENT_TIMESTAMP);");
     }
 
+    private static void ResetApprovalSteps(IEnumerable<TrxInvoiceApprovalFlow> steps, int fromLevel, string user, DateTime now)
+    {
+        foreach (var step in steps.Where(x => x.ApprovalLevel >= fromLevel))
+        {
+            step.Status = ApprovalFlowPending;
+            step.ActionBy = null;
+            step.ActionDate = null;
+            step.RejectionReason = null;
+            step.SignaturePath = null;
+            step.UpdatedBy = user;
+            step.UpdatedDate = now;
+        }
+    }
+
     private async Task<bool> IsFinanceDecisionPendingAsync(string invoiceId, string claimId)
     {
         var last = await _context.TrxInvoiceApprovals.AsNoTracking()
             .Where(x => x.TrxInvoiceId == invoiceId && x.TrxClaimId == claimId &&
-                (x.ApprovalAction == "FINANCE_APPROVED" || x.ApprovalAction == "FINANCE_RETURNED"))
+                (x.ApprovalAction == "FINANCE_APPROVED" || x.ApprovalAction == "FINANCE_RETURNED" || x.ApprovalAction == "RETURNED_LEVEL_1"))
             .OrderByDescending(x => x.ApprovedDate).ThenByDescending(x => x.Id)
             .Select(x => x.ApprovalAction).FirstOrDefaultAsync();
         return last != "FINANCE_APPROVED";
@@ -617,10 +631,12 @@ public class InvoiceController : Controller
         var audit = await _context.trx_audits.FirstOrDefaultAsync(x => x.id == item.TrxAuditId);
         if (audit == null) return NotFound();
         lumpsumFee = lumpsumMode == "ZERO" ? 0m : lumpsumFee;
+        // Saving the row is an explicit Finance verification of the distance.
         await LogFinanceEditAsync(id, claim!.id, "INVOICE_ITEM_UPDATE", item.Id,
-            new { item.AuditFee, item.LumpsumFee, item.IsDeleted, DistanceKm = audit.km_range },
-            new { AuditFee = auditFee, LumpsumFee = lumpsumFee, IsDeleted = false, DistanceKm = distanceKm });
+            new { item.AuditFee, item.LumpsumFee, item.IsDeleted, DistanceKm = audit.km_range, DistanceSource = audit.invoice_distance_source },
+            new { AuditFee = auditFee, LumpsumFee = lumpsumFee, IsDeleted = false, DistanceKm = distanceKm, DistanceSource = "MANUAL" });
         audit.km_range = distanceKm;
+        audit.invoice_distance_source = "MANUAL";
         audit.updated_by = GetCurrentUser();
         audit.updated_date = DateTime.Now;
         item.AuditFee = auditFee;
@@ -662,6 +678,57 @@ public class InvoiceController : Controller
 
     [HttpPost]
     [ValidateAntiForgeryToken]
+    public async Task<IActionResult> CalculateMissingDistances(string id)
+    {
+        try
+        {
+            await using var tx = await _context.Database.BeginTransactionAsync(System.Data.IsolationLevel.Serializable);
+            var (claim, error) = await GetEditableClaimAsync(id);
+            if (error != null) { TempData["Error"] = error; return RedirectToAction(nameof(Detail), null, new { id }, "spbu-details"); }
+            var items = await (from d in _context.TrxInvoiceDetails
+                               join a in _context.trx_audits on d.TrxAuditId equals a.id
+                               where d.TrxInvoiceId == id && !d.IsDeleted
+                               select new { Detail = d, Audit = a }).ToListAsync();
+            var count = 0;
+            foreach (var day in items.GroupBy(x => (x.Audit.audit_execution_time ?? x.Audit.created_date).Date))
+            {
+                var taken = day.Any(x => (x.Detail.LumpsumFee ?? 0m) > 0m);
+                foreach (var item in day.OrderBy(x => x.Detail.TrxAuditId, StringComparer.Ordinal))
+                {
+                    var a = item.Audit;
+                    if (a.km_range > 0m || (a.invoice_distance_source != null && a.invoice_distance_source != "MISSING")) continue;
+                    if (string.IsNullOrWhiteSpace(a.app_user_id)) continue;
+                    var road = await _context.Database.SqlQuery<decimal?>($"SELECT public.epas_invoice_road_km({a.app_user_id}, {a.spbu_id}) AS \"Value\"").SingleAsync();
+                    var km = road ?? await _context.Database.SqlQuery<decimal?>($"SELECT public.epas_invoice_boundary_km({a.app_user_id}, {a.spbu_id}) AS \"Value\"").SingleAsync();
+                    if (!km.HasValue) continue;
+                    var old = new { DistanceKm = a.km_range, DistanceSource = a.invoice_distance_source, item.Detail.LumpsumFee };
+                    a.km_range = km.Value;
+                    a.invoice_distance_source = road.HasValue ? "ROAD_MASTER" : "BOUNDARY_ESTIMATE";
+                    a.updated_by = GetCurrentUser(); a.updated_date = DateTime.Now;
+                    // Preserve Finance overrides. A previously edited item is not automatically assigned lumpsum.
+                    var edited = await _context.Database.SqlQuery<int>($@"SELECT count(*)::int AS ""Value"" FROM public.trx_invoice_finance_change_log WHERE invoice_id = {id} AND item_id = {item.Detail.Id} AND item_type = 'INVOICE_ITEM_UPDATE'").SingleAsync();
+                    if (!taken && km.Value > 80m && edited == 0)
+                    {
+                        item.Detail.LumpsumFee = 400000m;
+                        taken = true;
+                    }
+                    item.Detail.UpdatedBy = GetCurrentUser(); item.Detail.UpdatedDate = DateTime.Now;
+                    await LogFinanceEditAsync(id, claim!.id, "DISTANCE_AUTO", item.Detail.Id, old,
+                        new { DistanceKm = a.km_range, DistanceSource = a.invoice_distance_source, item.Detail.LumpsumFee });
+                    count++;
+                }
+            }
+            NormalizeDateTimesForPostgres();
+            await _context.SaveChangesAsync();
+            await tx.CommitAsync();
+            TempData["Success"] = $"{count} jarak dihitung. Jika masih belum tersedia, lengkapi koordinat atau isi manual.";
+        }
+        catch (Exception) { TempData["Error"] = "Perhitungan jarak gagal. Periksa SQL/koordinat dan coba lagi."; }
+        return RedirectToAction(nameof(Detail), null, new { id }, "spbu-details");
+    }
+
+    [HttpPost]
+    [ValidateAntiForgeryToken]
     public async Task<IActionResult> FinanceDecision(string id, string decision, InvoiceApprovalPostVM model)
     {
         try
@@ -683,6 +750,14 @@ public class InvoiceController : Controller
             await SeedInvoiceFeesFromAuditsAsync(details);
             if (decision == "approve")
             {
+                var activeAuditIds = details.Where(x => !x.IsDeleted).Select(x => x.TrxAuditId).ToList();
+                if (await _context.trx_audits.AnyAsync(a => activeAuditIds.Contains(a.id) &&
+                    (a.invoice_distance_source == "MISSING" || a.invoice_distance_source == "BOUNDARY_ESTIMATE" ||
+                     (a.invoice_distance_source == null && a.km_range == 0m))))
+                {
+                    TempData["Error"] = "Jarak kosong/estimasi garis lurus wajib diverifikasi Finance: koreksi jarak aktual dan klik Simpan pada baris terkait.";
+                    return RedirectToAction(nameof(Detail), null, new { id }, "spbu-details");
+                }
                 var validation = await ValidateExpenseClaimsAsync(claim!.id);
                 if (validation != null) { TempData["Error"] = validation; return RedirectToAction(nameof(Detail), new { id }); }
             }
@@ -702,6 +777,8 @@ public class InvoiceController : Controller
                 claim.status = ClaimInProgressSubmit;
                 claim.completed_date = null;
                 invoice.CompletedDate = null;
+                var steps = await _context.TrxInvoiceApprovalFlows.Where(x => x.TrxInvoiceId == id).ToListAsync();
+                ResetApprovalSteps(steps, 1, GetCurrentUser(), now);
             }
             NormalizeDateTimesForPostgres();
             await _context.SaveChangesAsync();
@@ -775,7 +852,7 @@ public class InvoiceController : Controller
                 return RedirectToAction(nameof(Detail), new { id = invoiceId });
             }
 
-            if (claim.status == ClaimUnderReview && flowSteps.All(x => x.Status == ApprovalFlowPending && x.ActionDate == null)
+            if (flowSteps.All(x => x.Status == ApprovalFlowPending && x.ActionDate == null)
                 && await IsFinanceDecisionPendingAsync(invoiceId, claim.id))
             {
                 TempData["Error"] = "Invoice harus disetujui Finance terlebih dahulu.";
@@ -990,7 +1067,7 @@ public class InvoiceController : Controller
                 return RedirectToAction(nameof(Detail), new { id = invoiceId });
             }
 
-            if (claim.status == ClaimUnderReview && flowSteps.All(x => x.Status == ApprovalFlowPending && x.ActionDate == null)
+            if (flowSteps.All(x => x.Status == ApprovalFlowPending && x.ActionDate == null)
                 && await IsFinanceDecisionPendingAsync(invoiceId, claim.id))
             {
                 TempData["Error"] = "Invoice harus disetujui Finance terlebih dahulu.";
@@ -1020,68 +1097,37 @@ public class InvoiceController : Controller
                 }
             }
 
-            // Reject dapat dilakukan langsung sejak claim UNDER_REVIEW oleh
-            // user fixed yang sedang mendapat giliran approval.
-
             var now = DateTime.Now;
             var currentUser = GetCurrentUser();
             var rejectionReason = model.RejectionReason.Trim();
+            var level = pendingStep!.ApprovalLevel;
+            // Snapshot is append-only. Reset only the live workflow, never history.
+            await SeedInvoiceFeesFromAuditsAsync(invoiceDetails);
+            _context.TrxInvoiceApprovals.Add(await BuildApprovalSnapshot(
+                invoice, claim, invoiceDetails, $"RETURNED_LEVEL_{level}", rejectionReason));
+            ResetApprovalSteps(flowSteps, Math.Max(1, level - 1), currentUser, now);
 
-            if (pendingStep != null)
-            {
-                pendingStep.Status = ApprovalFlowRejected;
-                pendingStep.ActionBy = currentUser;
-                pendingStep.ActionDate = now;
-                pendingStep.RejectionReason = rejectionReason;
-                pendingStep.SignaturePath = await GetUserSignaturePathAsync(currentUserId);
-                pendingStep.UpdatedBy = currentUser;
-                pendingStep.UpdatedDate = now;
-
-                foreach (var future in flowSteps.Where(x =>
-                    x.Status == ApprovalFlowPending &&
-                    x.ApprovalLevel > pendingStep.ApprovalLevel))
-                {
-                    future.Status = ApprovalFlowCancelled;
-                    future.UpdatedBy = currentUser;
-                    future.UpdatedDate = now;
-                }
-            }
-
-            var approval = await BuildApprovalSnapshot(
-                invoice,
-                claim,
-                invoiceDetails,
-                pendingStep == null
-                    ? "REJECTED"
-                    : $"REJECTED_LEVEL_{pendingStep.ApprovalLevel}",
-                rejectionReason
-            );
-
-            invoice.Status = InvoiceRejected;
+            invoice.Status = InvoiceInProgress;
+            invoice.CompletedDate = null;
             invoice.UpdatedBy = currentUser;
             invoice.UpdatedDate = now;
-
-            claim.status = ClaimRejected;
-            claim.completed_date = now;
+            claim.status = level == 1 ? ClaimUnderReview : ClaimPendingApproval;
+            claim.completed_date = null;
             claim.updated_by = currentUser;
             claim.updated_date = now;
-
             foreach (var detail in invoiceDetails)
             {
-                detail.Status = InvoiceDetailNotClaimed;
+                detail.Status = InvoiceDetailInProgress;
                 detail.UpdatedBy = currentUser;
                 detail.UpdatedDate = now;
             }
 
-            _context.TrxInvoiceApprovals.Add(approval);
-
             NormalizeDateTimesForPostgres();
             await _context.SaveChangesAsync();
             await approvalTransaction.CommitAsync();
-
-            TempData["Success"] = pendingStep == null
-                ? "Invoice berhasil ditolak."
-                : $"Invoice ditolak pada approval level {pendingStep.ApprovalLevel}.";
+            TempData["Success"] = level == 1
+                ? "Invoice dikembalikan ke Finance untuk review ulang."
+                : $"Invoice dikembalikan dari level {level} ke level {level - 1}.";
 
             return RedirectToAction(nameof(Detail), new { id = invoiceId });
         }
@@ -1561,7 +1607,8 @@ public class InvoiceController : Controller
                 IsDeleted = det.IsDeleted,
                 AuditFee = det.AuditFee,
                 LumpsumFee = det.LumpsumFee,
-                DistanceKm = aud.km_range
+                DistanceKm = aud.km_range,
+                DistanceSource = aud.invoice_distance_source
             }
         ).ToListAsync();
 
@@ -1586,6 +1633,7 @@ public class InvoiceController : Controller
                 Date = DateTime.SpecifyKind(x.AuditDate, DateTimeKind.Utc),
                 Description = x.Description,
                 DistanceKm = distanceKm,
+                DistanceSource = x.DistanceSource ?? (distanceKm > 0m ? "LEGACY" : "MISSING"),
                 LumpsumEligible = distanceKm > 80m,
                 IsDeleted = x.IsDeleted,
                 ClaimAmount = 0,
@@ -1610,11 +1658,11 @@ public class InvoiceController : Controller
             .GroupBy(x => GetClaimExpenseCategory(x.claim_item_type), StringComparer.OrdinalIgnoreCase)
             .ToDictionary(g => g.Key, g => g.First(), StringComparer.OrdinalIgnoreCase);
 
-        var latestApproval = await _context.TrxInvoiceApprovals
-            .AsNoTracking()
-            .Where(x => x.TrxInvoiceId == invoice.Id && x.TrxClaimId == claim.id)
-            .OrderByDescending(x => x.ApprovedDate)
-            .FirstOrDefaultAsync();
+        var approvalHistory = await _context.TrxInvoiceApprovals.AsNoTracking()
+            .Where(x => x.TrxInvoiceId == invoice.Id)
+            .OrderByDescending(x => x.ApprovedDate).ThenByDescending(x => x.Id)
+            .ToListAsync();
+        var latestApproval = approvalHistory.FirstOrDefault(x => x.TrxClaimId == claim.id);
 
         var approvalSteps = await (
             from flow in _context.TrxInvoiceApprovalFlows.AsNoTracking()
@@ -1774,6 +1822,7 @@ public class InvoiceController : Controller
             RejectionReason = latestApproval?.RejectionReason,
 
             ApprovalSteps = approvalSteps,
+            ApprovalHistory = approvalHistory,
             ApprovalUserOptions = approvalUserOptions,
             ApprovalLevel1UserOptions = approvalLevel1UserOptions,
             ApprovalLevel2UserOptions = approvalLevel2UserOptions,

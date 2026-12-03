@@ -535,6 +535,8 @@ public partial class EpasDbContext : DbContext
             entity.Property(e => e.form_status_auditor2)
                 .HasMaxLength(100);
 
+            entity.Property(e => e.invoice_distance_source).HasMaxLength(30);
+
             entity.Property(e => e.km_range)
                 .HasPrecision(10, 2)
                 .HasDefaultValue(0);

@@ -761,31 +761,59 @@
                 border-top: 0;
             }
 
+            /* Eight explicit widths total 100%; action column must not collapse. */
             .detail-table .no-col {
-                width: 5%;
+                width: 4%;
                 text-align: center;
             }
 
             .detail-table .date-col {
-                width: 12%;
+                width: 11%;
             }
 
             .detail-table .expense-col {
-                width: 25%;
+                width: 24%;
             }
 
-            .detail-table th:nth-child(4),
-            .detail-table td:nth-child(4) {
-                width: 15%;
+            .detail-table th:nth-child(4), .detail-table td:nth-child(4) {
+                width: 13%;
             }
 
-            .detail-table th:nth-child(5),
-            .detail-table td:nth-child(5),
-            .detail-table th:nth-child(6),
-            .detail-table td:nth-child(6),
-            .detail-table th:nth-child(7),
-            .detail-table td:nth-child(7) {
-                width: 14.3%;
+            .detail-table th:nth-child(5), .detail-table td:nth-child(5) {
+                width: 13%;
+            }
+
+            .detail-table th:nth-child(6), .detail-table td:nth-child(6) {
+                width: 12%;
+            }
+
+            .detail-table th:nth-child(7), .detail-table td:nth-child(7) {
+                width: 13%;
+            }
+
+            .detail-table th:nth-child(8), .detail-table td:nth-child(8) {
+                width: 10%;
+            }
+
+            .detail-table .action-cell {
+                white-space: normal;
+                word-break: normal;
+                overflow-wrap: normal;
+            }
+
+                .detail-table .action-cell .btn {
+                    white-space: nowrap;
+                }
+
+            .detail-table .deleted-label {
+                display: inline-block;
+                white-space: nowrap;
+                font-size: 11px;
+            }
+
+            .detail-table .form-control, .detail-table .form-select {
+                min-width: 0 !important;
+                width: 100%;
             }
 
             .detail-table .amount-col {
@@ -1456,7 +1484,14 @@
             <label for="spbuDateFilter" class="fw-semibold mb-0">Filter tanggal audit:</label>
             <input type="date" id="spbuDateFilter" class="form-control form-control-sm" style="max-width:180px" />
             <button type="button" class="btn btn-sm btn-outline-secondary" onclick="document.getElementById('spbuDateFilter').value=''; filterSpbuRows();">Semua tanggal</button>
-            <span class="text-muted small">Jarak dari batas kota (km), default lumpsum Rp400.000 untuk jarak di atas 80 km (sekali per tanggal). Finance dapat mengoreksi jarak dan nominal.</span>
+            @if (Model.CanFinanceEdit)
+            {
+                <form method="post" asp-action="CalculateMissingDistances" asp-route-id="@Model.Id" class="js-finance-edit m-0">
+                    @Html.AntiForgeryToken()
+                    <button type="submit" class="btn btn-sm btn-outline-primary">Hitung jarak kosong</button>
+                </form>
+            }
+            <span class="text-muted small">Jarak otomatis memakai master jarak jalan jika lengkap; jika tidak, estimasi garis lurus. Finance wajib memeriksa dan menyimpan jarak aktual untuk estimasi/jarak kosong. Default lumpsum Rp400.000 untuk jarak di atas 80 km (sekali per tanggal).</span>
         </div>
 
         <div class="invoice-table-wrap">
@@ -1521,9 +1556,22 @@
                                     {
                                         <span>@DistanceDisplay(item.DistanceKm)</span>
                                     }
-                                    <div class="small @(item.LumpsumEligible ? "text-success" : "text-muted")">
-                                        @(item.LumpsumEligible ? "Eligible lumpsum" : "Non-lumpsum")
-                                    </div>
+                                    @if (item.DistanceSource == "MISSING")
+                                    {
+                                        <div class="small text-warning">Jarak belum tersedia</div>
+                                    }
+                                    else
+                                    {
+                                        <div class="small @(item.LumpsumEligible ? "text-success" : "text-muted")">@(item.LumpsumEligible ? "Eligible lumpsum" : "Non-lumpsum")</div>
+                                        @if (item.DistanceSource == "BOUNDARY_ESTIMATE")
+                                        {
+                                            <div class="small text-warning">Estimasi garis lurus</div>
+                                        }
+                                        else if (item.DistanceSource == "ROAD_MASTER")
+                                        {
+                                            <div class="small text-success">Master jarak jalan</div>
+                                        }
+                                    }
                                 </td>
 
                                 <td class="amount-col">
@@ -1584,7 +1632,7 @@
                                     {
                                         @if (Model.CanFinanceEdit && !item.IsDeleted)
                                         {
-                                            <div class="d-flex flex-column gap-1" style="min-width:125px">
+                                            <div class="d-flex flex-column gap-1" style="min-width:0">
                                                 <select name="lumpsumMode" form="spbu-edit-@i" class="form-select form-select-sm js-lumpsum-mode" data-amount-id="lumpsum-@i" aria-label="Jenis lumpsum">
                                                     <option value="ZERO" selected="@(item.Lumpsum <= 0m)">0</option>
                                                     <option value="LUMPSUM" selected="@(item.Lumpsum > 0m)">Lumpsum</option>
@@ -1600,16 +1648,16 @@
                                     }
                                 </td>
 
-                                <td class="center-col">
+                                <td class="center-col action-cell">
                                     @if (Model.CanFinanceEdit)
                                     {
                                         @if (item.IsDeleted)
                                         {
-                                            <span class="text-danger small">Dihapus dari tagihan</span>
+                                            <span class="text-danger deleted-label" title="Dihapus dari tagihan">Dihapus</span>
                                         }
                                         else
                                         {
-                                            <div class="d-flex flex-column gap-1 align-items-stretch" style="min-width:86px">
+                                            <div class="d-flex flex-column gap-1 align-items-stretch" style="min-width:0">
                                                 <form id="spbu-edit-@i" method="post" asp-action="UpdateInvoiceItem" asp-route-id="@Model.Id" class="js-finance-edit m-0">
                                                     @Html.AntiForgeryToken()
                                                     <input type="hidden" name="detailId" value="@item.TrxInvoiceDetailId" />
@@ -1839,6 +1887,32 @@
 
     <div class="invoice-card">
         <h2 class="section-title">Persetujuan</h2>
+        @if (Model.ApprovalHistory.Any())
+        {
+            <details class="mb-3">
+                <summary class="fw-semibold">Riwayat approval (@Model.ApprovalHistory.Count)</summary>
+                <div class="table-responsive mt-2">
+                    <table class="table table-sm align-middle">
+                        <thead><tr><th>Waktu</th><th>Oleh</th><th>Aksi</th><th>Alasan</th></tr></thead>
+                        <tbody>
+                            @foreach (var log in Model.ApprovalHistory)
+                            {
+                                var actionLabel = log.ApprovalAction switch
+                                {
+                                    "FINANCE_RETURNED" => "Finance → Auditor",
+                                    "FINANCE_APPROVED" => "Finance → Level 1",
+                                    "RETURNED_LEVEL_1" => "Level 1 → Finance",
+                                    "RETURNED_LEVEL_2" => "Level 2 → Level 1",
+                                    "RETURNED_LEVEL_3" => "Level 3 → Level 2",
+                                    _ => log.ApprovalAction
+                                };
+                                <tr><td>@log.ApprovedDate.ToString("dd/MM/yyyy HH:mm:ss")</td><td>@log.ApprovedBy</td><td>@actionLabel</td><td>@log.RejectionReason</td></tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        }
 
         @if (Model.ApprovalSteps?.Any() == true)
         {
@@ -1968,7 +2042,7 @@
                                 <div>
                                     <div class="decision-title">Keputusan Approval</div>
                                     <div class="decision-subtitle">
-                                        @(Model.CanFinanceEdit ? "Finance dapat mengedit rincian, menyetujui, atau mengembalikan invoice untuk revisi Auditor." : "Anda adalah approver fixed user yang aktif pada level ini.")
+                                        @(Model.CanFinanceEdit ? "Finance dapat mengedit rincian, menyetujui, atau mengembalikan invoice untuk revisi Auditor." : "Tidak Setuju mengembalikan invoice ke satu level sebelumnya.")
                                     </div>
                                 </div>
 
@@ -2107,7 +2181,7 @@ else if (isPendingApproval)
             const textarea = document.querySelector('textarea[name="RejectionReason"]');
 
             if (!textarea) {
-                return confirm('Yakin ingin menolak invoice ini?');
+                return confirm('Yakin ingin mengembalikan invoice ke tahap sebelumnya?');
             }
 
             if (textarea.value.trim().length === 0) {
@@ -2116,7 +2190,7 @@ else if (isPendingApproval)
                 return false;
             }
 
-            return confirm('Yakin ingin menolak invoice ini?');
+            return confirm('Yakin ingin mengembalikan invoice ke tahap sebelumnya?');
         }
 
         function confirmApprove() {

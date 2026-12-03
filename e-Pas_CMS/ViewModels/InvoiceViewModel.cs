@@ -74,6 +74,7 @@ namespace e_Pas_CMS.ViewModels
         public List<string> ExpenseWarnings { get; set; } = new();
         public bool CanFinanceEdit { get; set; }
         public bool FinanceDecisionPending { get; set; }
+        public List<TrxInvoiceApproval> ApprovalHistory { get; set; } = new();
 
         public List<InvoicePrintLineVM> PrintLines { get; set; } = new();
 
@@ -210,6 +211,7 @@ namespace e_Pas_CMS.ViewModels
         public decimal Lumpsum { get; set; }
 
         public decimal DistanceKm { get; set; }
+        public string DistanceSource { get; set; } = "MISSING";
         public bool LumpsumEligible { get; set; }
         public bool IsDeleted { get; set; }
     }

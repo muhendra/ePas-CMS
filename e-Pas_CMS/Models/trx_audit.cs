@@ -80,6 +80,8 @@ public partial class trx_audit
     public string? source_trx_audit_id { get; set; }
 
     public decimal km_range { get; set; }
+
+    public string? invoice_distance_source { get; set; }
     public DateTime? review_audit_started_at { get; set; }
 
     public string? review_audit_started_by { get; set; }

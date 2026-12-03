@@ -205,11 +205,11 @@
 
     <div class="col-md-3">
         <select name="importMode" class="form-select" required>
-            <option value="KEEP" selected>Keep Data Sebelumnya</option>
-            <option value="REPLACE">Perbaharui Data</option>
+            <option value="KEEP">Keep Data Sebelumnya</option>
+            <option value="REPLACE" selected>Perbaharui Data</option>
         </select>
         <small class="text-muted">
-            Perbaharui: audit lama menjadi DELETED dan dibuat trx_audit baru.
+            Perbaharui: audit lama diganti; invoice belum diklaim memakai periode yang sama tanpa menambah tagihan duplikat.
         </small>
     </div>
 
