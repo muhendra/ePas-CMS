@@ -1385,9 +1385,9 @@
     @* Jangan render @claimStatus / raw DB status di sini.
        Banner wajib memakai display label. *@
     <div class="status-banner @statusClass">
-        @(Model.FinanceDecisionPending ? "Menunggu Review Finance" : statusText)
+        @(Model.FinanceDecisionPending ? "Menunggu Review Finance" : claimStatus == "REJECTED" ? "Dikembalikan ke Auditor untuk Revisi" : statusText)
     </div>
-    @if (claimStatus == "IN_PROGRESS_SUBMIT" && !string.IsNullOrWhiteSpace(Model.RejectionReason))
+    @if ((claimStatus == "IN_PROGRESS_SUBMIT" || claimStatus == "REJECTED") && !string.IsNullOrWhiteSpace(Model.RejectionReason))
     {
         <div class="alert alert-warning">Alasan revisi Finance: @Model.RejectionReason</div>
     }
@@ -2114,7 +2114,7 @@
                         </div>
                     </div>
 
-                    <div class="approval-rejected">Tidak Setuju</div>
+                    <div class="approval-rejected">Tidak Setuju - Menunggu Revisi Auditor</div>
 
                     @if (!string.IsNullOrWhiteSpace(Model.RejectionReason))
                     {

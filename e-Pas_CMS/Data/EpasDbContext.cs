@@ -1603,6 +1603,8 @@ public partial class EpasDbContext : DbContext
                 .HasMaxLength(500)
                 .IsRequired();
 
+            entity.Property(e => e.status).HasColumnName("status").HasMaxLength(50).HasDefaultValue("ACTIVE");
+
             entity.Property(e => e.created_by)
                 .HasColumnName("created_by")
                 .HasMaxLength(50)

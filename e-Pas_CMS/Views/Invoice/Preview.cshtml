@@ -23,22 +23,8 @@
     var amountDue = Model.TotalExpense - Model.LessDirectCharges - Model.LessAdvances;
     // Pertahankan desain template asli; hanya data baris yang dipaginasi.
     // Maksimal 30 item/lembar. Lembar penutup disisakan ruang untuk bank dan tanda tangan.
-    var allPrintLines = (Model.PrintLines ?? new List<InvoicePrintLineVM>())
-        .OrderBy(x => x.Date.Date)
-        .ThenBy(x => x.Description)
-        .ThenBy(x => x.Date)
-        .ToList();
-    var printPages = new List<List<InvoicePrintLineVM>>();
-    const int maxRowsPerPage = 30;
-    const int finalPageRows = 12;
-    var offset = 0;
-    while (allPrintLines.Count - offset > finalPageRows)
-    {
-        var count = Math.Min(maxRowsPerPage, allPrintLines.Count - offset - finalPageRows);
-        printPages.Add(allPrintLines.GetRange(offset, count));
-        offset += count;
-    }
-    printPages.Add(allPrintLines.Skip(offset).ToList());
+    var allPrintLines = Model.PrintLines ?? new List<InvoicePrintLineVM>();
+    var printPages = InvoicePrintPagination.Split(allPrintLines);
 
     // Bank, homebase dan ID Auditor berasal dari app_user via InvoiceController.
     // Tampilkan tanda '-' apabila rekening belum diinput.
@@ -390,8 +376,32 @@
                 }
             }
 
+            /* Both data and summary use exactly the same column grid. */
+            .invoice-summary-table td {
+                border-top: 0;
+            }
+
+            .invoice-summary-table tr + tr td {
+                border-top: 1px solid var(--line);
+            }
+
+            .invoice-table td {
+                overflow-wrap: anywhere;
+            }
+
+            .invoice-table .currency {
+                white-space: nowrap;
+            }
+
+            @@page {
+                size: A4 landscape;
+                margin: 6mm;
+            }
+
             @@media print {
-                body {
+                html, body {
+                    margin: 0;
+                    padding: 0;
                     background: #fff;
                 }
 
@@ -402,60 +412,71 @@
                 .invoice-sheet {
                     width: 100%;
                     margin: 0;
-                    padding: 3mm;
+                    padding: 2mm;
                     box-shadow: none;
-                    page-break-after: always;
                     break-after: page;
+                    page-break-after: always;
                 }
 
-                    .invoice-sheet:last-of-type {
-                        page-break-after: auto;
-                        break-after: auto;
-                    }
-
-                .invoice-footer,
-                .after-table,
-                .bottom-section,
-                .sign-card {
-                    page-break-inside: avoid;
+                .invoice-sheet-final {
+                    break-after: auto;
+                    page-break-after: auto;
                     break-inside: avoid;
+                    page-break-inside: avoid;
                 }
-                /* Biarkan ringkasan + 'Signed' tetap bersama pada halaman terakhir. */
-                .invoice-table th,
-                .invoice-table td {
-                    padding: 2px 3px;
-                    line-height: 1.08;
+
+                .invoice-footer, .invoice-table tr, .after-table, .bottom-section, .sign-card {
+                    break-inside: avoid;
+                    page-break-inside: avoid;
+                }
+
+                .top-header {
+                    grid-template-columns: 29% 1fr 25%;
+                    gap: 8px;
+                    margin-bottom: 5px;
+                }
+
+                .info-block {
+                    margin-bottom: 5px;
+                }
+
+                .info-row {
+                    min-height: 14px;
+                }
+
+                .info-line {
+                    min-height: 14px;
+                    padding: 1px 4px;
+                }
+
+                .invoice-table th, .invoice-table td {
                     font-size: 7px;
+                    line-height: 1.1;
+                    padding: 1px 2px;
                 }
 
                 .invoice-table td {
                     height: 13px;
                 }
 
-                .top-header {
-                    margin-bottom: 8px;
+                .invoice-table .currency {
+                    white-space: normal;
                 }
 
-                .info-block {
-                    margin-bottom: 8px;
+                .after-table {
+                    gap: 12px;
+                    margin-top: 5px;
+                    grid-template-columns: 1fr 40%;
+                }
+
+                .notes-block + .notes-block {
+                    margin-top: 3px;
                 }
 
                 .bottom-section {
-                    margin-top: 10px;
-                }
-
-                .sign-card {
-                    min-height: 50px;
-                }
-
-                .invoice-sheet-final {
-                    break-inside: avoid;
-                    page-break-inside: avoid;
-                }
-
-                .invoice-table tr {
-                    break-inside: avoid;
-                    page-break-inside: avoid;
+                    gap: 12px;
+                    margin-top: 5px;
+                    grid-template-columns: 30% 1fr;
                 }
 
                 .sign-grid {
@@ -467,56 +488,17 @@
                     min-height: 36px;
                 }
 
-                .notes-block + .notes-block {
-                    margin-top: 3px;
+                .sign-role {
+                    margin-bottom: 3px;
                 }
 
-                .after-table {
-                    gap: 12px;
-                    margin-top: 5px;
-                    grid-template-columns: 1fr 40%;
+                .bank-title {
+                    margin-bottom: 3px;
                 }
 
-                .bottom-section {
-                    gap: 12px;
-                    margin-top: 5px;
-                    grid-template-columns: 30% 1fr;
-                }
-
-                .top-header {
-                    grid-template-columns: 29% 1fr 25%;
-                    gap: 8px;
-                }
-
-                .invoice-table td {
-                    overflow-wrap: anywhere;
-                }
-
-                .invoice-table .currency {
-                    white-space: normal;
-                }
-
-                .invoice-sheet-final .invoice-table th,
-                .invoice-sheet-final .invoice-table td {
-                    font-size: 6.6px;
-                    padding: 1px 2px;
-                }
-
-                .invoice-sheet-final .invoice-table td {
-                    height: 11px;
-                }
-
-                .invoice-sheet-final .after-table {
-                    margin-top: 6px;
-                }
-
-                .invoice-sheet-final .bottom-section {
-                    margin-top: 6px;
-                }
-
-                @@page {
-                    size: A4 landscape;
-                    margin: 6mm;
+                .bank-table td {
+                    height: 15px;
+                    padding: 1px 3px;
                 }
             }
     </style>
@@ -533,7 +515,7 @@
         var pageLines = printPages[pageIndex];
         var isLastPage = pageIndex == printPages.Count - 1;
         var previousLines = printPages.Take(pageIndex).Sum(p => p.Count);
-        var rowCount = Math.Max(pageLines.Count, isLastPage ? 12 : 0);
+        var rowCount = Math.Max(pageLines.Count, isLastPage ? InvoicePrintPagination.FinalPageRows : 0);
         var sheetClass = isLastPage ? "invoice-sheet invoice-sheet-final" : "invoice-sheet";
         var carried = printPages.Take(pageIndex).SelectMany(x => x).ToList();
 
@@ -578,13 +560,24 @@
             </div>
 
             <table class="invoice-table">
+                <colgroup>
+                    <col style="width:3.5%" />
+                    <col style="width:6%" />
+                    <col style="width:21%" />
+                    <col style="width:5%" />
+                    <col style="width:8.5%" />
+                    @for (var column = 0; column < 7; column++)
+                    {
+                        <col style="width:8%" />
+                    }
+                </colgroup>
                 <thead>
                     <tr>
-                        <th rowspan="2" style="width:40px;">No</th>
-                        <th rowspan="2" style="width:68px;">Date</th>
-                        <th rowspan="2" style="width:245px;">Details of Expense</th>
-                        <th rowspan="2" style="width:56px;">Cost<br />Centre</th>
-                        <th rowspan="2" style="width:96px;">TOTAL EXPENSE</th>
+                        <th rowspan="2">No</th>
+                        <th rowspan="2">Date</th>
+                        <th rowspan="2">Details of Expense</th>
+                        <th rowspan="2">Cost<br />Centre</th>
+                        <th rowspan="2">TOTAL EXPENSE</th>
                         <th colspan="7">Descriptions</th>
                     </tr>
                     <tr>
@@ -632,18 +625,15 @@
                 <div class="invoice-footer">
                     <table class="invoice-table invoice-summary-table">
                         <colgroup>
-                            <col style="width:3.4%" />
-                            <col style="width:5.8%" />
+                            <col style="width:3.5%" />
+                            <col style="width:6%" />
                             <col style="width:21%" />
-                            <col style="width:4.8%" />
-                            <col style="width:8.2%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.1%" />
-                            <col style="width:8.2%" />
+                            <col style="width:5%" />
+                            <col style="width:8.5%" />
+                            @for (var column = 0; column < 7; column++)
+                            {
+                                <col style="width:8%" />
+                            }
                         </colgroup>
                         <tbody>
                             <tr>

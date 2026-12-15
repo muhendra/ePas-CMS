@@ -825,10 +825,9 @@ public class RegularAuditImportController : Controller
                 // =====================================================
                 // STAGE 4 - MOBILE INVOICE SEED + FIXED APPROVAL FLOW
                 // =====================================================
-                // Satu invoice = satu auditor + satu periode invoice.
-                // Semua SPBU auditor pada periode yang sama menjadi banyak
-                // trx_invoice_detail di invoice yang sama. Claim tetap dibuat
-                // oleh mobile, bukan saat import CMS.
+                // Satu invoice = satu batch upload + satu auditor + satu periode.
+                // KEEP tidak membuat duplikat; REPLACE mempertahankan draft terkait.
+                // Claim tetap dibuat oleh mobile, bukan saat import CMS.
                 //
                 // Approval flow sudah dibuat otomatis saat upload:
                 //   L1 tri.handayani -> L2 rommy.irawan -> L3 sabar.kembaren
@@ -854,6 +853,7 @@ public class RegularAuditImportController : Controller
                 await SeedGroupedInvoicesAsync(
                     invoiceSeedItems,
                     invoiceAuditIds,
+                    affectedInvoiceIds,
                     fixedApprovers,
                     invoicePeriodStartDate,
                     currentUser,
@@ -873,6 +873,7 @@ public class RegularAuditImportController : Controller
                 {
                     if (await _context.TrxInvoiceDetails.AnyAsync(x => x.TrxInvoiceId == oldId)) continue;
                     var old = await _context.TrxInvoices.FirstAsync(x => x.Id == oldId);
+                    await LockDraftInvoiceAsync(oldId);
                     _context.TrxInvoiceApprovalFlows.RemoveRange(await _context.TrxInvoiceApprovalFlows
                         .Where(x => x.TrxInvoiceId == oldId).ToListAsync());
                     _context.TrxInvoices.Remove(old);
@@ -1506,6 +1507,7 @@ public class RegularAuditImportController : Controller
     private async Task SeedGroupedInvoicesAsync(
         List<InvoiceSeedItem> seedItems,
         HashSet<string> invoiceAuditIds,
+        List<string> affectedInvoiceIds,
         IReadOnlyList<FixedApproverInfo> fixedApprovers,
         int invoicePeriodStartDate,
         string currentUser,
@@ -1586,21 +1588,19 @@ public class RegularAuditImportController : Controller
             var periodEnd = group.Key.PeriodEnd;
             var auditor = auditorById[group.Key.AuditorId];
 
-            // Reuse invoice NOT_CLAIMED untuk auditor + periode yang sama.
-            // Bila invoice periode tersebut sudah diproses mobile/approval, jangan
-            // diam-diam menambah SPBU ke transaksi yang sedang/selesai diproses.
-            var samePeriodInvoices = await _context.TrxInvoices
-                .Where(x =>
+            // A NEW upload is a new invoice batch, even for the same period.
+            // REPLACE reuses only the draft actually touched by the replaced audits.
+            // Never merge unrelated drafts or attach to a claim already submitted.
+            var replacementDrafts = await _context.TrxInvoices
+                .Where(x => affectedInvoiceIds.Contains(x.Id) &&
                     x.AppUserId == group.Key.AuditorId &&
                     x.InvoicePeriodStart >= periodStart && x.InvoicePeriodStart < periodStart.AddDays(1) &&
                     x.InvoicePeriodEnd >= periodEnd && x.InvoicePeriodEnd < periodEnd.AddDays(1) &&
-                    x.Status != "DELETED")
-                .OrderBy(x => x.CreatedDate)
-                .ToListAsync();
-
-            if (samePeriodInvoices.Count > 1)
-                throw new InvalidOperationException($"Invoice duplikat auditor {auditor.username} periode {periodStart:dd/MM/yyyy}. Jalankan rekonsiliasi draft sebelum upload.");
-            var invoice = samePeriodInvoices.FirstOrDefault();
+                    x.Status == "NOT_CLAIMED")
+                .OrderBy(x => x.CreatedDate).ToListAsync();
+            if (replacementDrafts.Count > 1)
+                throw new InvalidOperationException($"REPLACE mencakup beberapa invoice draft auditor {auditor.username}; upload per invoice agar tidak tergabung.");
+            var invoice = replacementDrafts.SingleOrDefault();
             if (invoice != null)
             {
                 await LockDraftInvoiceAsync(invoice.Id);

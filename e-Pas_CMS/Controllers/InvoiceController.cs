@@ -101,8 +101,11 @@ public class InvoiceController : Controller
                 join usr in _context.app_users.AsNoTracking()
                     on inv.AppUserId equals usr.id into audUser
                 from usr in audUser.DefaultIfEmpty()
-                where
-                    (
+                where claim.status != "DELETED" &&
+                    claim.id == _context.TrxClaims.Where(newer => newer.trx_invoice_id == inv.Id && newer.status != "DELETED")
+                        .OrderByDescending(newer => newer.created_date).ThenByDescending(newer => newer.id)
+                        .Select(newer => newer.id).FirstOrDefault() &&
+                    ((
                         // Mobile Submit
                         // trx_invoice        = IN_PROGRESS
                         // trx_invoice_detail = IN_PROGRESS
@@ -140,7 +143,7 @@ public class InvoiceController : Controller
                         claim.status == ClaimRejected
                         && inv.Status == InvoiceRejected
                         && det.Status == InvoiceDetailNotClaimed
-                    )
+                    ))
                 select new
                 {
                     Invoice = inv,
@@ -247,8 +250,8 @@ public class InvoiceController : Controller
                                 .Where(cd => cd.trx_claim_id == g.Key.ClaimId)
                                 .Sum(cd => (decimal?)cd.amount) ?? 0
                         )
-                        + g.Sum(x => x.Detail.AuditFee)
-                        + g.Sum(x => x.Detail.LumpsumFee ?? 0m)
+                        + (_context.TrxInvoiceDetails.Where(d => d.TrxInvoiceId == g.Key.Id && !d.IsDeleted)
+                            .Sum(d => (decimal?)(d.AuditFee + (d.LumpsumFee ?? 0m))) ?? 0m)
                 });
 
             ViewBag.SummaryTotalInvoice = await grouped.CountAsync();
@@ -428,7 +431,7 @@ public class InvoiceController : Controller
         var activeClaimStatus = await _context.TrxClaims
             .AsNoTracking()
             .Where(x => x.trx_invoice_id == id && x.status != "DELETED")
-            .OrderByDescending(x => x.created_date)
+            .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
             .Select(x => x.status)
             .FirstOrDefaultAsync();
 
@@ -455,7 +458,7 @@ public class InvoiceController : Controller
         var previewClaimStatus = await _context.TrxClaims
             .AsNoTracking()
             .Where(x => x.trx_invoice_id == id && x.status != "DELETED")
-            .OrderByDescending(x => x.created_date)
+            .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
             .Select(x => x.status)
             .FirstOrDefaultAsync();
 
@@ -548,7 +551,7 @@ public class InvoiceController : Controller
             return (null, "Invoice tidak dalam status proses Finance.");
         var claim = await _context.TrxClaims
             .Where(x => x.trx_invoice_id == invoiceId && x.status != "DELETED")
-            .OrderByDescending(x => x.created_date).FirstOrDefaultAsync();
+            .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id).FirstOrDefaultAsync();
         if (claim?.status != ClaimUnderReview)
             return (null, "Klaim hanya dapat diubah selama UNDER_REVIEW sebelum approval.");
         var steps = await _context.TrxInvoiceApprovalFlows.AsNoTracking()
@@ -772,11 +775,18 @@ public class InvoiceController : Controller
             claim.updated_date = now;
             if (decision == "return")
             {
-                // Preserve invoice identity, details, evidence and pending fixed-user steps.
-                // Mobile must allow editing/resubmission of this existing claim status.
-                claim.status = ClaimInProgressSubmit;
+                // Existing mobile contract: REJECTED exposes rejection reason and edit action.
+                // The auditor resubmits the SAME claim ID, never creates a second claim.
+                claim.status = ClaimRejected;
                 claim.completed_date = null;
+                invoice.Status = InvoiceRejected;
                 invoice.CompletedDate = null;
+                foreach (var detail in details)
+                {
+                    detail.Status = InvoiceDetailNotClaimed;
+                    detail.UpdatedBy = GetCurrentUser();
+                    detail.UpdatedDate = now;
+                }
                 var steps = await _context.TrxInvoiceApprovalFlows.Where(x => x.TrxInvoiceId == id).ToListAsync();
                 ResetApprovalSteps(steps, 1, GetCurrentUser(), now);
             }
@@ -785,8 +795,10 @@ public class InvoiceController : Controller
             await transaction.CommitAsync();
             TempData["Success"] = decision == "approve" ? "Finance setuju. Lanjut ke approval Level 1." : "Invoice dikembalikan kepada Auditor untuk revisi.";
         }
-        catch (Exception)
+        catch (Exception ex)
         {
+            HttpContext.RequestServices.GetRequiredService<ILogger<InvoiceController>>()
+                .LogError(ex, "Finance decision {Decision} failed for invoice {InvoiceId}", decision, id);
             TempData["Error"] = "Keputusan Finance gagal disimpan. Muat ulang invoice dan coba lagi.";
         }
         return RedirectToAction(nameof(Detail), new { id });
@@ -812,7 +824,7 @@ public class InvoiceController : Controller
 
             var claim = await _context.TrxClaims
                 .Where(x => x.trx_invoice_id == invoiceId && x.status != "DELETED")
-                .OrderByDescending(x => x.created_date)
+                .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
                 .FirstOrDefaultAsync();
 
             if (claim == null)
@@ -1027,7 +1039,7 @@ public class InvoiceController : Controller
 
             var claim = await _context.TrxClaims
                 .Where(x => x.trx_invoice_id == invoiceId && x.status != "DELETED")
-                .OrderByDescending(x => x.created_date)
+                .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
                 .FirstOrDefaultAsync();
 
             if (claim == null)
@@ -1150,7 +1162,7 @@ public class InvoiceController : Controller
         var exportClaimStatus = await _context.TrxClaims
             .AsNoTracking()
             .Where(x => x.trx_invoice_id == id && x.status != "DELETED")
-            .OrderByDescending(x => x.created_date)
+            .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
             .Select(x => x.status)
             .FirstOrDefaultAsync();
 
@@ -1192,301 +1204,313 @@ public class InvoiceController : Controller
         }
 
         using var workbook = new XLWorkbook();
-        var ws = workbook.Worksheets.Add("Invoice");
-
-        const int lastColumn = 17; // A:Q - sama dengan tabel Preview.
-        var yellow = XLColor.FromHtml("#FFF200");
-        var lightGray = XLColor.FromHtml("#F3F4F6");
-
-        ws.Style.Font.FontName = "Arial";
-        ws.Style.Font.FontSize = 9;
-        ws.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-
-        // ===== Header =====
-        ws.Range(1, 1, 2, 6).Merge();
-        ws.Cell(1, 1).Value = "PT Citrabuana Indoloka";
-        ws.Cell(1, 1).Style.Font.Bold = true;
-        ws.Cell(1, 1).Style.Font.FontSize = 16;
-        ws.Cell(1, 1).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-
-        ws.Range(3, 1, 3, 6).Merge();
-        ws.Cell(3, 1).Value = "In association with Intertek";
-        ws.Cell(3, 1).Style.Font.FontSize = 8;
-
-        ws.Range(1, 7, 3, 12).Merge();
-        ws.Cell(1, 7).Value = "INVOICE";
-        ws.Cell(1, 7).Style.Font.Bold = true;
-        ws.Cell(1, 7).Style.Font.FontSize = 20;
-        ws.Cell(1, 7).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
-        ws.Cell(1, 7).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-
-        ws.Range(1, 13, 3, 17).Merge();
-        ws.Cell(1, 13).Value = $"INVOICE NO. : {vm.InvoiceNo}";
-        ws.Cell(1, 13).Style.Fill.BackgroundColor = yellow;
-        ws.Cell(1, 13).Style.Font.Bold = true;
-        ws.Cell(1, 13).Style.Font.FontSize = 9;
-        ws.Cell(1, 13).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
-        ws.Cell(1, 13).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-
-        var info = new[]
+        var allLines = vm.PrintLines ?? new List<InvoicePrintLineVM>();
+        var printPages = InvoicePrintPagination.Split(allLines);
+        var previousCount = 0;
+        for (var pageIndex = 0; pageIndex < printPages.Count; pageIndex++)
         {
+            var isLastPage = pageIndex == printPages.Count - 1;
+            var lines = printPages[pageIndex];
+            var ws = workbook.Worksheets.Add(pageIndex == 0 ? "Invoice" : $"Invoice {pageIndex + 1}");
+
+            const int lastColumn = 17; // A:Q - sama dengan tabel Preview.
+            var yellow = XLColor.FromHtml("#FFF200");
+            var lightGray = XLColor.FromHtml("#F3F4F6");
+
+            ws.Style.Font.FontName = "Arial";
+            ws.Style.Font.FontSize = 9;
+            ws.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+
+            // ===== Header =====
+            ws.Range(1, 1, 2, 6).Merge();
+            ws.Cell(1, 1).Value = "PT Citrabuana Indoloka";
+            ws.Cell(1, 1).Style.Font.Bold = true;
+            ws.Cell(1, 1).Style.Font.FontSize = 16;
+            ws.Cell(1, 1).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+
+            ws.Range(3, 1, 3, 6).Merge();
+            ws.Cell(3, 1).Value = "In association with Intertek";
+            ws.Cell(3, 1).Style.Font.FontSize = 8;
+
+            ws.Range(1, 7, 3, 12).Merge();
+            ws.Cell(1, 7).Value = "INVOICE";
+            ws.Cell(1, 7).Style.Font.Bold = true;
+            ws.Cell(1, 7).Style.Font.FontSize = 20;
+            ws.Cell(1, 7).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            ws.Cell(1, 7).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+
+            ws.Range(1, 13, 3, 17).Merge();
+            ws.Cell(1, 13).Value = $"INVOICE NO. : {vm.InvoiceNo}";
+            ws.Cell(1, 13).Style.Fill.BackgroundColor = yellow;
+            ws.Cell(1, 13).Style.Font.Bold = true;
+            ws.Cell(1, 13).Style.Font.FontSize = 9;
+            ws.Cell(1, 13).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            ws.Cell(1, 13).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+
+            var info = new[]
+            {
             ("Name (Auditor)", $"{vm.EmployeeName} (ID: {vm.AuditorCode})"),
             ("Period", vm.Period),
             ("Kind of Job", vm.Job),
             ("Homebase", vm.Homebase)
         };
 
-        for (var i = 0; i < info.Length; i++)
-        {
-            var row = 5 + i;
-            ws.Range(row, 1, row, 2).Merge();
-            ws.Cell(row, 1).Value = info[i].Item1;
-            ws.Cell(row, 1).Style.Font.Bold = true;
-
-            ws.Range(row, 3, row, 7).Merge();
-            ws.Cell(row, 3).Value = info[i].Item2 ?? "";
-            ws.Range(row, 3, row, 7).Style.Border.BottomBorder = XLBorderStyleValues.Thin;
-        }
-
-        ws.Range(5, 13, 5, 14).Merge();
-        ws.Cell(5, 13).Value = "Status";
-        ws.Cell(5, 13).Style.Font.Bold = true;
-        ws.Range(5, 15, 5, 17).Merge();
-        ws.Cell(5, 15).Value = ViewBag.ClaimStatusLabel?.ToString() ?? vm.Status;
-        ws.Cell(5, 15).Style.Font.Bold = true;
-
-        // ===== Main invoice table =====
-        const int header1 = 10;
-        const int header2 = 11;
-        ws.Range(header1, 1, header2, 1).Merge().Value = "Nomor";
-        ws.Range(header1, 2, header2, 2).Merge().Value = "Date";
-        ws.Range(header1, 3, header2, 5).Merge().Value = "Details of Expense (Purpose, staff or others present)";
-        ws.Range(header1, 6, header2, 6).Merge().Value = "Contract / Cost Centre";
-        ws.Range(header1, 7, header2, 8).Merge().Value = "TOTAL EXPENSE";
-        ws.Range(header1, 9, header1, 17).Merge().Value = "Descriptions";
-
-        ws.Cell(header2, 9).Value = "Audit Fee";
-        ws.Cell(header2, 10).Value = "Lumpsum";
-        ws.Range(header2, 11, header2, 12).Merge().Value = "BPJS Kesehatan";
-        ws.Range(header2, 13, header2, 14).Merge().Value = "BPJS Ketenagakerjaan";
-        ws.Cell(header2, 15).Value = "Vehicle Maintenance";
-        ws.Cell(header2, 16).Value = "Internet Data";
-        ws.Cell(header2, 17).Value = "Others";
-
-        var headerRange = ws.Range(header1, 1, header2, lastColumn);
-        headerRange.Style.Font.Bold = true;
-        headerRange.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
-        headerRange.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
-        headerRange.Style.Alignment.WrapText = true;
-        headerRange.Style.Fill.BackgroundColor = lightGray;
-        SetAllBorders(headerRange);
-
-        var lines = vm.PrintLines ?? new List<InvoicePrintLineVM>();
-        var displayRows = Math.Max(lines.Count, 12);
-        var firstDataRow = 12;
-
-        for (var i = 0; i < displayRows; i++)
-        {
-            var row = firstDataRow + i;
-            var line = i < lines.Count ? lines[i] : null;
-
-            if (line != null)
+            for (var i = 0; i < info.Length; i++)
             {
-                ws.Cell(row, 1).Value = i + 1;
-                ws.Cell(row, 2).Value = line.Date;
-                ws.Cell(row, 2).Style.DateFormat.Format = "dd/MM/yyyy";
-                ws.Range(row, 3, row, 5).Merge().Value = line.Description ?? "";
-                ws.Cell(row, 6).Value = "102";
-                ws.Range(row, 7, row, 8).Merge().Value = line.Total;
-                ws.Cell(row, 9).Value = line.AuditFee;
-                ws.Cell(row, 10).Value = line.Lumpsum;
-                ws.Range(row, 11, row, 12).Merge().Value = line.BpjsKesehatan;
-                ws.Range(row, 13, row, 14).Merge().Value = line.BpjsKetenagakerjaan;
-                ws.Cell(row, 15).Value = line.VehicleMaintenance;
-                ws.Cell(row, 16).Value = line.Internet;
-                ws.Cell(row, 17).Value = line.Other;
+                var row = 5 + i;
+                ws.Range(row, 1, row, 2).Merge();
+                ws.Cell(row, 1).Value = info[i].Item1;
+                ws.Cell(row, 1).Style.Font.Bold = true;
 
-                foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
-                    ws.Cell(row, col).Style.NumberFormat.Format = "#,##0";
+                ws.Range(row, 3, row, 7).Merge();
+                ws.Cell(row, 3).Value = info[i].Item2 ?? "";
+                ws.Range(row, 3, row, 7).Style.Border.BottomBorder = XLBorderStyleValues.Thin;
+            }
+
+            ws.Range(5, 13, 5, 14).Merge();
+            ws.Cell(5, 13).Value = "Status";
+            ws.Cell(5, 13).Style.Font.Bold = true;
+            ws.Range(5, 15, 5, 17).Merge();
+            ws.Cell(5, 15).Value = ViewBag.ClaimStatusLabel?.ToString() ?? vm.Status;
+            ws.Cell(5, 15).Style.Font.Bold = true;
+
+            // ===== Main invoice table =====
+            const int header1 = 10;
+            const int header2 = 11;
+            ws.Range(header1, 1, header2, 1).Merge().Value = "Nomor";
+            ws.Range(header1, 2, header2, 2).Merge().Value = "Date";
+            ws.Range(header1, 3, header2, 5).Merge().Value = "Details of Expense (Purpose, staff or others present)";
+            ws.Range(header1, 6, header2, 6).Merge().Value = "Contract / Cost Centre";
+            ws.Range(header1, 7, header2, 8).Merge().Value = "TOTAL EXPENSE";
+            ws.Range(header1, 9, header1, 17).Merge().Value = "Descriptions";
+
+            ws.Cell(header2, 9).Value = "Audit Fee";
+            ws.Cell(header2, 10).Value = "Lumpsum";
+            ws.Range(header2, 11, header2, 12).Merge().Value = "BPJS Kesehatan";
+            ws.Range(header2, 13, header2, 14).Merge().Value = "BPJS Ketenagakerjaan";
+            ws.Cell(header2, 15).Value = "Vehicle Maintenance";
+            ws.Cell(header2, 16).Value = "Internet Data";
+            ws.Cell(header2, 17).Value = "Others";
+
+            var headerRange = ws.Range(header1, 1, header2, lastColumn);
+            headerRange.Style.Font.Bold = true;
+            headerRange.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            headerRange.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+            headerRange.Style.Alignment.WrapText = true;
+            headerRange.Style.Fill.BackgroundColor = lightGray;
+            SetAllBorders(headerRange);
+
+            var displayRows = isLastPage ? Math.Max(lines.Count, InvoicePrintPagination.FinalPageRows) : lines.Count;
+            var firstDataRow = 12;
+
+            for (var i = 0; i < displayRows; i++)
+            {
+                var row = firstDataRow + i;
+                var line = i < lines.Count ? lines[i] : null;
+
+                if (line != null)
+                {
+                    ws.Cell(row, 1).Value = previousCount + i + 1;
+                    ws.Cell(row, 2).Value = line.Date;
+                    ws.Cell(row, 2).Style.DateFormat.Format = "dd/MM/yyyy";
+                    ws.Range(row, 3, row, 5).Merge().Value = line.Description ?? "";
+                    ws.Cell(row, 6).Value = "102";
+                    ws.Range(row, 7, row, 8).Merge().Value = line.Total;
+                    ws.Cell(row, 9).Value = line.AuditFee;
+                    ws.Cell(row, 10).Value = line.Lumpsum;
+                    ws.Range(row, 11, row, 12).Merge().Value = line.BpjsKesehatan;
+                    ws.Range(row, 13, row, 14).Merge().Value = line.BpjsKetenagakerjaan;
+                    ws.Cell(row, 15).Value = line.VehicleMaintenance;
+                    ws.Cell(row, 16).Value = line.Internet;
+                    ws.Cell(row, 17).Value = line.Other;
+
+                    foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
+                        ws.Cell(row, col).Style.NumberFormat.Format = "#,##0";
+                }
+                else
+                {
+                    ws.Range(row, 3, row, 5).Merge();
+                    ws.Range(row, 7, row, 8).Merge();
+                    ws.Range(row, 11, row, 12).Merge();
+                    ws.Range(row, 13, row, 14).Merge();
+                }
+
+                ws.Row(row).Height = 16;
+                var dataRange = ws.Range(row, 1, row, lastColumn);
+                dataRange.Style.Alignment.WrapText = true;
+                SetAllBorders(dataRange);
+            }
+
+            var summaryRow = firstDataRow + displayRows;
+
+            var lastPrintRow = summaryRow;
+            if (!isLastPage)
+            {
+                ws.Range(summaryRow, 1, summaryRow, 6).Merge().Value = "Continued on next page";
+                ws.Range(summaryRow, 7, summaryRow, lastColumn).Merge().Value = $"Page {pageIndex + 1} of {printPages.Count}";
+                SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
             }
             else
             {
-                ws.Range(row, 3, row, 5).Merge();
-                ws.Range(row, 7, row, 8).Merge();
-                ws.Range(row, 11, row, 12).Merge();
-                ws.Range(row, 13, row, 14).Merge();
-            }
+                // Brought forward
+                ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = "Brought forward from continuation sheet";
+                var carried = allLines.Take(previousCount).ToList();
+                ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = carried.Sum(x => x.Total);
+                ws.Cell(summaryRow, 9).Value = carried.Sum(x => x.AuditFee);
+                ws.Cell(summaryRow, 10).Value = carried.Sum(x => x.Lumpsum);
+                ws.Range(summaryRow, 11, summaryRow, 12).Merge().Value = carried.Sum(x => x.BpjsKesehatan);
+                ws.Range(summaryRow, 13, summaryRow, 14).Merge().Value = carried.Sum(x => x.BpjsKetenagakerjaan);
+                ws.Cell(summaryRow, 15).Value = carried.Sum(x => x.VehicleMaintenance);
+                ws.Cell(summaryRow, 16).Value = carried.Sum(x => x.Internet);
+                ws.Cell(summaryRow, 17).Value = carried.Sum(x => x.Other);
+                foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
+                    ws.Cell(summaryRow, col).Style.NumberFormat.Format = "#,##0";
+                SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
 
-            ws.Row(row).Height = 16;
-            var dataRange = ws.Range(row, 1, row, lastColumn);
-            dataRange.Style.Alignment.WrapText = true;
-            SetAllBorders(dataRange);
-        }
+                // Totals
+                summaryRow++;
+                ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = "TOTAL / CARRIED FORWARD";
+                ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = vm.TotalExpense;
+                ws.Cell(summaryRow, 9).Value = vm.TotalAuditFee;
+                ws.Cell(summaryRow, 10).Value = vm.TotalLumpsum;
+                ws.Range(summaryRow, 11, summaryRow, 12).Merge().Value = ExpenseAmount("BPJS_KESEHATAN");
+                ws.Range(summaryRow, 13, summaryRow, 14).Merge().Value = ExpenseAmount("BPJS_KETENAGAKERJAAN");
+                ws.Cell(summaryRow, 15).Value = ExpenseAmount("VEHICLE_MAINTENANCE");
+                ws.Cell(summaryRow, 16).Value = ExpenseAmount("INTERNET");
+                ws.Cell(summaryRow, 17).Value = ExpenseAmount("OTHER");
+                ws.Range(summaryRow, 1, summaryRow, lastColumn).Style.Font.Bold = true;
+                foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
+                    ws.Cell(summaryRow, col).Style.NumberFormat.Format = "#,##0";
+                SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
 
-        var summaryRow = firstDataRow + displayRows;
-
-        // Brought forward
-        ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = "Brought forward from continuation sheet";
-        var priorCount = Math.Max(0, lines.Count - 12);
-        var carried = lines.Take(priorCount).ToList();
-        ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = carried.Sum(x => x.Total);
-        ws.Cell(summaryRow, 9).Value = carried.Sum(x => x.AuditFee);
-        ws.Cell(summaryRow, 10).Value = carried.Sum(x => x.Lumpsum);
-        ws.Range(summaryRow, 11, summaryRow, 12).Merge().Value = carried.Sum(x => x.BpjsKesehatan);
-        ws.Range(summaryRow, 13, summaryRow, 14).Merge().Value = carried.Sum(x => x.BpjsKetenagakerjaan);
-        ws.Cell(summaryRow, 15).Value = carried.Sum(x => x.VehicleMaintenance);
-        ws.Cell(summaryRow, 16).Value = carried.Sum(x => x.Internet);
-        ws.Cell(summaryRow, 17).Value = carried.Sum(x => x.Other);
-        foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
-            ws.Cell(summaryRow, col).Style.NumberFormat.Format = "#,##0";
-        SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
-
-        // Totals
-        summaryRow++;
-        ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = "TOTAL / CARRIED FORWARD";
-        ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = vm.TotalExpense;
-        ws.Cell(summaryRow, 9).Value = vm.TotalAuditFee;
-        ws.Cell(summaryRow, 10).Value = vm.TotalLumpsum;
-        ws.Range(summaryRow, 11, summaryRow, 12).Merge().Value = ExpenseAmount("BPJS_KESEHATAN");
-        ws.Range(summaryRow, 13, summaryRow, 14).Merge().Value = ExpenseAmount("BPJS_KETENAGAKERJAAN");
-        ws.Cell(summaryRow, 15).Value = ExpenseAmount("VEHICLE_MAINTENANCE");
-        ws.Cell(summaryRow, 16).Value = ExpenseAmount("INTERNET");
-        ws.Cell(summaryRow, 17).Value = ExpenseAmount("OTHER");
-        ws.Range(summaryRow, 1, summaryRow, lastColumn).Style.Font.Bold = true;
-        foreach (var col in new[] { 7, 9, 10, 11, 13, 15, 16, 17 })
-            ws.Cell(summaryRow, col).Style.NumberFormat.Format = "#,##0";
-        SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
-
-        var amountDue = vm.TotalExpense - vm.LessDirectCharges - vm.LessAdvances;
-        foreach (var summary in new[]
-        {
+                var amountDue = vm.TotalExpense - vm.LessDirectCharges - vm.LessAdvances;
+                foreach (var summary in new[]
+                {
             ("LESS DIRECT CHARGES", vm.LessDirectCharges),
             ("LESS ADVANCES", vm.LessAdvances),
             ("AMOUNT DUE TO/FROM EMPLOYEE", amountDue)
         })
-        {
-            summaryRow++;
-            ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = summary.Item1;
-            ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = summary.Item2;
-            ws.Range(summaryRow, 3, summaryRow, 8).Style.Font.Bold = true;
-            ws.Cell(summaryRow, 7).Style.NumberFormat.Format = "#,##0";
-            SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
-        }
+                {
+                    summaryRow++;
+                    ws.Range(summaryRow, 3, summaryRow, 6).Merge().Value = summary.Item1;
+                    ws.Range(summaryRow, 7, summaryRow, 8).Merge().Value = summary.Item2;
+                    ws.Range(summaryRow, 3, summaryRow, 8).Style.Font.Bold = true;
+                    ws.Cell(summaryRow, 7).Style.NumberFormat.Format = "#,##0";
+                    SetAllBorders(ws.Range(summaryRow, 1, summaryRow, lastColumn));
+                }
 
-        // ===== Statement / notes =====
-        var statementRow = summaryRow + 2;
-        ws.Range(statementRow, 10, statementRow, 17).Merge().Value = "Report Statement";
-        ws.Range(statementRow, 10, statementRow, 17).Style.Font.Bold = true;
-        ws.Range(statementRow + 1, 10, statementRow + 3, 17).Merge().Value =
-            "The expenses submitted herein are a true and accurate record of prudent costs necessarily incurred on behalf of Intertek. " +
-            "These costs are supported by original receipts wherever possible and have not previously been reimbursed.";
-        ws.Range(statementRow + 1, 10, statementRow + 3, 17).Style.Alignment.WrapText = true;
-        ws.Range(statementRow + 1, 10, statementRow + 3, 17).Style.Alignment.Vertical = XLAlignmentVerticalValues.Top;
+                // ===== Statement / notes =====
+                var statementRow = summaryRow + 2;
+                ws.Range(statementRow, 10, statementRow, 17).Merge().Value = "Report Statement";
+                ws.Range(statementRow, 10, statementRow, 17).Style.Font.Bold = true;
+                ws.Range(statementRow + 1, 10, statementRow + 3, 17).Merge().Value =
+                    "The expenses submitted herein are a true and accurate record of prudent costs necessarily incurred on behalf of Intertek. " +
+                    "These costs are supported by original receipts wherever possible and have not previously been reimbursed.";
+                ws.Range(statementRow + 1, 10, statementRow + 3, 17).Style.Alignment.WrapText = true;
+                ws.Range(statementRow + 1, 10, statementRow + 3, 17).Style.Alignment.Vertical = XLAlignmentVerticalValues.Top;
 
-        var notesRow = statementRow + 5;
-        ws.Range(notesRow, 1, notesRow, 8).Merge().Value = "Claimant";
-        ws.Range(notesRow, 1, notesRow, 8).Style.Font.Bold = true;
-        ws.Range(notesRow + 1, 1, notesRow + 2, 8).Merge().Value =
-            "Receipts/invoices for the above are properly documented, attached and cross-referenced.";
-        ws.Range(notesRow + 1, 1, notesRow + 2, 8).Style.Alignment.WrapText = true;
+                var notesRow = statementRow + 5;
+                ws.Range(notesRow, 1, notesRow, 8).Merge().Value = "Claimant";
+                ws.Range(notesRow, 1, notesRow, 8).Style.Font.Bold = true;
+                ws.Range(notesRow + 1, 1, notesRow + 2, 8).Merge().Value =
+                    "Receipts/invoices for the above are properly documented, attached and cross-referenced.";
+                ws.Range(notesRow + 1, 1, notesRow + 2, 8).Style.Alignment.WrapText = true;
 
-        ws.Range(notesRow + 3, 1, notesRow + 3, 8).Merge().Value = "Accountant / Authoriser";
-        ws.Range(notesRow + 3, 1, notesRow + 3, 8).Style.Font.Bold = true;
-        ws.Range(notesRow + 4, 1, notesRow + 5, 8).Merge().Value =
-            "Checked calculations, reasonableness, receipts, dates and supporting documents. Approver may approve or reject the claim.";
-        ws.Range(notesRow + 4, 1, notesRow + 5, 8).Style.Alignment.WrapText = true;
+                ws.Range(notesRow + 3, 1, notesRow + 3, 8).Merge().Value = "Accountant / Authoriser";
+                ws.Range(notesRow + 3, 1, notesRow + 3, 8).Style.Font.Bold = true;
+                ws.Range(notesRow + 4, 1, notesRow + 5, 8).Merge().Value =
+                    "Checked calculations, reasonableness, receipts, dates and supporting documents. Approver may approve or reject the claim.";
+                ws.Range(notesRow + 4, 1, notesRow + 5, 8).Style.Alignment.WrapText = true;
 
-        // ===== Bank detail =====
-        var bottomRow = notesRow + 7;
-        ws.Range(bottomRow, 1, bottomRow, 6).Merge().Value = "Please transfer to:";
-        ws.Range(bottomRow, 1, bottomRow, 6).Style.Font.Bold = true;
-        ws.Range(bottomRow, 1, bottomRow, 6).Style.Font.Underline = XLFontUnderlineValues.Single;
+                // ===== Bank detail =====
+                var bottomRow = notesRow + 7;
+                ws.Range(bottomRow, 1, bottomRow, 6).Merge().Value = "Please transfer to:";
+                ws.Range(bottomRow, 1, bottomRow, 6).Style.Font.Bold = true;
+                ws.Range(bottomRow, 1, bottomRow, 6).Style.Font.Underline = XLFontUnderlineValues.Single;
 
-        var bankRows = new[]
-        {
+                var bankRows = new[]
+                {
             ("NAME", vm.BankOwner ?? ""),
             ("Bank", vm.BankName ?? ""),
             ("A/C No.", vm.BankAccount ?? "")
         };
-        for (var i = 0; i < bankRows.Length; i++)
-        {
-            var row = bottomRow + 1 + i;
-            ws.Range(row, 1, row, 2).Merge().Value = bankRows[i].Item1;
-            ws.Range(row, 3, row, 6).Merge().Value = bankRows[i].Item2;
-            ws.Range(row, 1, row, 6).Style.Fill.BackgroundColor = yellow;
-            ws.Range(row, 1, row, 2).Style.Font.Bold = true;
-            SetAllBorders(ws.Range(row, 1, row, 6));
-        }
+                for (var i = 0; i < bankRows.Length; i++)
+                {
+                    var row = bottomRow + 1 + i;
+                    ws.Range(row, 1, row, 2).Merge().Value = bankRows[i].Item1;
+                    ws.Range(row, 3, row, 6).Merge().Value = bankRows[i].Item2;
+                    ws.Range(row, 1, row, 6).Style.Fill.BackgroundColor = yellow;
+                    ws.Range(row, 1, row, 2).Style.Font.Bold = true;
+                    SetAllBorders(ws.Range(row, 1, row, 6));
+                }
 
-        // ===== Signatures / approval =====
-        var signatureStart = bottomRow;
-        var signatureBlocks = new[]
-        {
+                // ===== Signatures / approval =====
+                ws.Range(bottomRow, 9, bottomRow, 17).Merge().Value = "Signed:";
+                var signatureStart = bottomRow + 1;
+                var signatureBlocks = new[]
+                {
             (Name: vm.EmployeeName ?? "-", Role: "Requestor", Date: vm.ClaimDate.ToString("dd/MM/yyyy"), Status: "SUBMITTED"),
             (Name: ApprovalName(1, "tri.handayani"), Role: "Approval Level 1", Date: ApprovalDate(1), Status: ApprovalStatus(1)),
             (Name: ApprovalName(2, "rommy.irawan"), Role: "Approval Level 2", Date: ApprovalDate(2), Status: ApprovalStatus(2)),
             (Name: ApprovalName(3, "sabar.kembaren"), Role: "Approval Level 3", Date: ApprovalDate(3), Status: ApprovalStatus(3))
         };
 
-        for (var i = 0; i < signatureBlocks.Length; i++)
-        {
-            var block = signatureBlocks[i];
-            var isLeft = i % 2 == 0;
-            var pairRow = signatureStart + (i / 2) * 4;
-            var startCol = isLeft ? 9 : 14;
-            var endCol = isLeft ? 13 : 17;
+                for (var i = 0; i < signatureBlocks.Length; i++)
+                {
+                    var block = signatureBlocks[i];
+                    var isLeft = i % 2 == 0;
+                    var pairRow = signatureStart + (i / 2) * 4;
+                    var startCol = isLeft ? 9 : 14;
+                    var endCol = isLeft ? 13 : 17;
 
-            ws.Range(pairRow, startCol, pairRow, endCol).Merge().Value = block.Name;
-            ws.Range(pairRow, startCol, pairRow, endCol).Style.Font.Bold = true;
-            ws.Range(pairRow, startCol, pairRow, endCol).Style.Border.BottomBorder = XLBorderStyleValues.Thin;
-            ws.Range(pairRow + 1, startCol, pairRow + 1, endCol).Merge().Value = block.Role;
-            ws.Range(pairRow + 2, startCol, pairRow + 2, endCol).Merge().Value =
-                string.IsNullOrWhiteSpace(block.Date) ? block.Status : $"{block.Status} · {block.Date}";
-            ws.Range(pairRow + 2, startCol, pairRow + 2, endCol).Style.Font.FontSize = 8;
+                    ws.Range(pairRow, startCol, pairRow, endCol).Merge().Value = block.Name;
+                    ws.Range(pairRow, startCol, pairRow, endCol).Style.Font.Bold = true;
+                    ws.Range(pairRow, startCol, pairRow, endCol).Style.Border.BottomBorder = XLBorderStyleValues.Thin;
+                    ws.Range(pairRow + 1, startCol, pairRow + 1, endCol).Merge().Value = block.Role;
+                    ws.Range(pairRow + 2, startCol, pairRow + 2, endCol).Merge().Value =
+                        string.IsNullOrWhiteSpace(block.Date) ? block.Status : $"{block.Status} · {block.Date}";
+                    ws.Range(pairRow + 2, startCol, pairRow + 2, endCol).Style.Font.FontSize = 8;
+                }
+
+                lastPrintRow = signatureStart + 6;
+            }
+            // ===== Widths / print =====
+            ws.Column(1).Width = 6;
+            ws.Column(2).Width = 11;
+            ws.Column(3).Width = 15;
+            ws.Column(4).Width = 15;
+            ws.Column(5).Width = 15;
+            ws.Column(6).Width = 10;
+            ws.Column(7).Width = 5;
+            ws.Column(8).Width = 12;
+            ws.Column(9).Width = 12;
+            ws.Column(10).Width = 12;
+            ws.Column(11).Width = 8;
+            ws.Column(12).Width = 10;
+            ws.Column(13).Width = 8;
+            ws.Column(14).Width = 10;
+            ws.Column(15).Width = 14;
+            ws.Column(16).Width = 12;
+            ws.Column(17).Width = 12;
+
+            ws.Rows(1, 3).Height = 20;
+            ws.Row(1).Height = 26;
+            ws.Row(header1).Height = 24;
+            ws.Row(header2).Height = 30;
+
+            ws.ShowGridLines = false;
+            ws.PageSetup.PageOrientation = XLPageOrientation.Landscape;
+            ws.PageSetup.PaperSize = XLPaperSize.A4Paper;
+            // One sheet = one physical page; footer and signatures cannot split.
+            ws.PageSetup.FitToPages(1, 1);
+            ws.PageSetup.PrintAreas.Add(ws.Range(1, 1, lastPrintRow, lastColumn).RangeAddress.ToString());
+            ws.PageSetup.Margins.Left = 0.25;
+            ws.PageSetup.Margins.Right = 0.25;
+            ws.PageSetup.Margins.Top = 0.30;
+            ws.PageSetup.Margins.Bottom = 0.30;
+            ws.PageSetup.CenterHorizontally = true;
+            previousCount += lines.Count;
         }
-
-        // ===== Widths / print =====
-        ws.Column(1).Width = 6;
-        ws.Column(2).Width = 11;
-        ws.Column(3).Width = 15;
-        ws.Column(4).Width = 15;
-        ws.Column(5).Width = 15;
-        ws.Column(6).Width = 10;
-        ws.Column(7).Width = 5;
-        ws.Column(8).Width = 12;
-        ws.Column(9).Width = 12;
-        ws.Column(10).Width = 12;
-        ws.Column(11).Width = 8;
-        ws.Column(12).Width = 10;
-        ws.Column(13).Width = 8;
-        ws.Column(14).Width = 10;
-        ws.Column(15).Width = 14;
-        ws.Column(16).Width = 12;
-        ws.Column(17).Width = 12;
-
-        ws.Rows(1, 3).Height = 20;
-        ws.Row(1).Height = 26;
-        ws.Row(header1).Height = 24;
-        ws.Row(header2).Height = 30;
-
-        ws.ShowGridLines = false;
-        ws.PageSetup.PageOrientation = XLPageOrientation.Landscape;
-        ws.PageSetup.PaperSize = XLPaperSize.A4Paper;
-        // Keep each printed Excel page readable instead of shrinking all rows to one A4.
-        // The final page reserves space for brought-forward, bank and signatures.
-        ws.PageSetup.FitToPages(1, 0);
-        ws.PageSetup.SetRowsToRepeatAtTop(1, header2);
-        var printed = 0;
-        while (lines.Count - printed > 12)
-        {
-            printed += Math.Min(30, lines.Count - printed - 12);
-            ws.PageSetup.AddHorizontalPageBreak(firstDataRow + printed);
-        }
-        ws.PageSetup.Margins.Left = 0.25;
-        ws.PageSetup.Margins.Right = 0.25;
-        ws.PageSetup.Margins.Top = 0.30;
-        ws.PageSetup.Margins.Bottom = 0.30;
-        ws.PageSetup.CenterHorizontally = true;
 
         using var stream = new MemoryStream();
         workbook.SaveAs(stream);
@@ -1551,7 +1575,7 @@ public class InvoiceController : Controller
         var claim = await _context.TrxClaims
             .AsNoTracking()
             .Where(x => x.trx_invoice_id == id && x.status != "DELETED")
-            .OrderByDescending(x => x.created_date)
+            .OrderByDescending(x => x.created_date).ThenByDescending(x => x.id)
             .FirstOrDefaultAsync();
 
         if (claim == null)
@@ -1650,7 +1674,7 @@ public class InvoiceController : Controller
 
         var attachments = await _context.TrxClaimMedias
             .AsNoTracking()
-            .Where(x => x.trx_claim_id == claim.id)
+            .Where(x => x.trx_claim_id == claim.id && x.status == "ACTIVE")
             .ToListAsync();
 
         var attachmentGroups = attachments
@@ -1754,7 +1778,7 @@ public class InvoiceController : Controller
         }).Concat(details.Where(x => !x.IsDeleted && x.Lumpsum > 0m).Select(x => new InvoicePrintLineVM
         {
             Date = x.Date.Date,
-            Description = "Lumpsum - " + x.Description,
+            Description = "Lumsum",
             Lumpsum = x.Lumpsum
         })).Concat(claimExpenses.Select(x =>
         {
@@ -1770,7 +1794,9 @@ public class InvoiceController : Controller
                 Internet = category == "INTERNET" ? x.Amount : 0m,
                 Other = category == "OTHER" ? x.Amount : 0m
             };
-        })).OrderBy(x => x.Date.Date).ThenBy(x => x.Description).ThenBy(x => x.Date).ToList();
+        })).OrderBy(x => x.Date.Date)
+            .ThenBy(x => x.AuditFee != 0m ? 0 : x.Lumpsum != 0m ? 1 : 2)
+            .ThenBy(x => x.Date).ThenBy(x => x.Description, StringComparer.Ordinal).ToList();
 
         var vm = new InvoiceDetailViewModel
         {
@@ -1974,7 +2000,7 @@ public class InvoiceController : Controller
         var warnings = GetExpenseWarnings(expenses
             .Select(x => (x.claim_item_type, x.description, x.amount, x.expense_date)).ToList());
         var media = await _context.TrxClaimMedias.AsNoTracking()
-            .Where(x => x.trx_claim_id == claimId)
+            .Where(x => x.trx_claim_id == claimId && x.status == "ACTIVE")
             .Select(x => new { x.claim_item_type, x.media_path }).ToListAsync();
         foreach (var item in expenses.Where(x => x.amount > 0))
         {

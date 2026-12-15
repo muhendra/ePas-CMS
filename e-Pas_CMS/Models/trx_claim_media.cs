@@ -14,6 +14,8 @@ public partial class trx_claim_media
 
     public string media_path { get; set; } = null!;
 
+    public string status { get; set; } = "ACTIVE";
+
     public string created_by { get; set; } = null!;
 
     public DateTime created_date { get; set; }
