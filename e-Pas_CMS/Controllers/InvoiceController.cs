@@ -459,7 +459,12 @@ public class InvoiceController : Controller
         SetAllBorders(totalRange);
 
         using var stream = new MemoryStream();
-        workbook.SaveAs(stream);
+        // Persist calculated values as well as formulas so totals are visible
+        // in Excel previews and readers that do not recalculate on open.
+        workbook.SaveAs(stream, new SaveOptions
+        {
+            EvaluateFormulasBeforeSaving = true
+        });
         return File(stream.ToArray(),
             "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
             $"SUMMARY INVOICE AUDITOR_{month.ToString("MMMM_yyyy", CultureInfo.InvariantCulture)}.xlsx");
