@@ -384,13 +384,12 @@ public class InvoiceController : Controller
         Header("K7:K8", "KETENAGAKERJAAN");
         Header("L6:L8", "VEHICLE");
         Header("M6:M8", "INTERNET");
-        Header("N6:N8", "FREID DOCUMENT");
-        Header("O6:O8", "BAGASI");
-        Header("P6:P8", "HOTEL");
-        Header("Q6:Q8", "OTHERS");
-        Header("R6:R8", "TOTAL");
+        Header("N6:N8", "BAGASI");
+        Header("O6:O8", "HOTEL");
+        Header("P6:P8", "OTHERS");
+        Header("Q6:Q8", "TOTAL");
 
-        var header = ws.Range("A6:R8");
+        var header = ws.Range("A6:Q8");
         header.Style.Fill.BackgroundColor = XLColor.FromHtml("#E8E8E8");
         header.Style.Font.FontName = "Tahoma";
         header.Style.Font.FontSize = 10;
@@ -401,7 +400,7 @@ public class InvoiceController : Controller
         SetAllBorders(header);
 
         double[] widths = { 5.57, 37.57, 39.29, 21, 12, 11.71, 14, 14, 13.86,
-            12.57, 20.29, 11.57, 11.57, 18.29, 11.86, 11, 12.14, 16 };
+            12.57, 20.29, 11.57, 11.57, 11.86, 11, 12.14, 16 };
         for (var col = 1; col <= widths.Length; col++)
             ws.Column(col).Width = widths[col - 1];
 
@@ -423,28 +422,28 @@ public class InvoiceController : Controller
             ws.Cell(r, 11).Value = item.BpjsKetenagakerjaan;
             ws.Cell(r, 12).Value = item.Vehicle;
             ws.Cell(r, 13).Value = item.Internet;
-            ws.Cell(r, 14).Value = item.FreidDocument;
-            ws.Cell(r, 15).Value = item.Bagasi;
-            ws.Cell(r, 16).Value = item.Hotel;
-            ws.Cell(r, 17).Value = item.Others;
-            ws.Cell(r, 18).FormulaA1 = $"SUM(G{r}:Q{r})";
+            ws.Cell(r, 14).Value = item.Bagasi;
+            ws.Cell(r, 15).Value = item.Hotel;
+            // Retain the amount of the removed category in Others.
+            ws.Cell(r, 16).Value = item.Others + item.FreidDocument;
+            ws.Cell(r, 17).FormulaA1 = $"SUM(G{r}:P{r})";
             r++;
         }
         if (r > firstRow)
         {
-            SetAllBorders(ws.Range(firstRow, 1, r - 1, 18));
-            ws.Range(firstRow, 1, r - 1, 18).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+            SetAllBorders(ws.Range(firstRow, 1, r - 1, 17));
+            ws.Range(firstRow, 1, r - 1, 17).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
             ws.Range(firstRow, 3, r - 1, 3).Style.Font.FontName = "Tahoma";
             ws.Range(firstRow, 4, r - 1, 6).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
             ws.Range(firstRow, 5, r - 1, 6).Style.NumberFormat.Format = "dd-mmm-yy";
-            ws.Range(firstRow, 7, r - 1, 18).Style.NumberFormat.Format = amountFormat;
+            ws.Range(firstRow, 7, r - 1, 17).Style.NumberFormat.Format = amountFormat;
         }
 
         // Template leaves one blank row between the details and grand total.
         var totalRow = r + 1;
         ws.Cell(totalRow, 2).Value = "TOTAL";
         ws.Cell(totalRow, 2).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
-        for (var col = 7; col <= 18; col++)
+        for (var col = 7; col <= 17; col++)
         {
             var cell = ws.Cell(totalRow, col);
             var letter = ((char)('A' + col - 1)).ToString();
@@ -453,10 +452,10 @@ public class InvoiceController : Controller
             else
                 cell.Value = 0m;
         }
-        var totalRange = ws.Range(totalRow, 1, totalRow, 18);
+        var totalRange = ws.Range(totalRow, 1, totalRow, 17);
         totalRange.Style.Font.Bold = true;
         totalRange.Style.Font.FontSize = 12;
-        ws.Range(totalRow, 7, totalRow, 18).Style.NumberFormat.Format = amountFormat;
+        ws.Range(totalRow, 7, totalRow, 17).Style.NumberFormat.Format = amountFormat;
         SetAllBorders(totalRange);
 
         using var stream = new MemoryStream();
