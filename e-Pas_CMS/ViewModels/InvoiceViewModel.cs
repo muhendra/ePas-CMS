@@ -313,6 +313,21 @@ namespace e_Pas_CMS.ViewModels
         public string InvoiceNo { get; set; } = "";
         public string AuditorName { get; set; } = "";
         public string AuditorCode { get; set; } = "";
-        public decimal TotalAmount { get; set; }
+        public string Homebase { get; set; } = "";
+        public DateTime? AuditStart { get; set; }
+        public DateTime? AuditEnd { get; set; }
+        public decimal AuditFee { get; set; }
+        public decimal Lumpsum { get; set; }
+        public decimal Transport { get; set; }
+        public decimal BpjsKesehatan { get; set; }
+        public decimal BpjsKetenagakerjaan { get; set; }
+        public decimal Vehicle { get; set; }
+        public decimal Internet { get; set; }
+        public decimal FreidDocument { get; set; }
+        public decimal Bagasi { get; set; }
+        public decimal Hotel { get; set; }
+        public decimal Others { get; set; }
+        public decimal TotalAmount => AuditFee + Lumpsum + Transport + BpjsKesehatan
+            + BpjsKetenagakerjaan + Vehicle + Internet + FreidDocument + Bagasi + Hotel + Others;
     }
 }

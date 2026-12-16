@@ -1,5 +1,4 @@
 ﻿using System.Globalization;
-using System.Text;
 using System.Text.Json;
 using ClosedXML.Excel;
 using e_Pas_CMS.Data;
@@ -348,17 +347,123 @@ public class InvoiceController : Controller
     {
         if (!await HasFinanceReportingRoleAsync()) return Forbid();
         var result = await BuildMonthlySummaryAsync(period);
-        var sb = new StringBuilder();
-        sb.AppendLine("No Invoice,Nama Auditor,ID Auditor,Total Pendapatan (Rp)");
-        foreach (var row in result.Items)
-            sb.AppendLine(string.Join(",", new[]
-            {
-                Csv(row.InvoiceNo), Csv(row.AuditorName), Csv(row.AuditorCode),
-                Csv(row.TotalAmount.ToString("0.##", CultureInfo.InvariantCulture))
-            }));
-        sb.AppendLine($"{Csv("TOTAL")},,,{Csv(result.Total.ToString("0.##", CultureInfo.InvariantCulture))}");
-        var bytes = Encoding.UTF8.GetPreamble().Concat(Encoding.UTF8.GetBytes(sb.ToString())).ToArray();
-        return File(bytes, "text/csv", $"invoice-summary-{result.Period}.csv");
+        // Use a real Excel workbook: CSV cannot store merged headers, styles or formulas.
+        using var workbook = new XLWorkbook();
+        var ws = workbook.Worksheets.Add("Sheet1");
+        var month = DateTime.ParseExact(result.Period + "-01", "yyyy-MM-dd", CultureInfo.InvariantCulture);
+        ws.Style.Font.FontName = "Aptos Narrow";
+        ws.Style.Font.FontSize = 11;
+        ws.Cell("A3").Value = "SUMMARY INVOICE ";
+        ws.Cell("A3").Style.Font.Bold = true;
+        ws.Cell("A3").Style.Font.Italic = true;
+        ws.Cell("A3").Style.Font.FontSize = 16;
+        ws.Cell("D3").Value = month.ToString("MMMM,yyyy", CultureInfo.InvariantCulture).ToUpperInvariant();
+        ws.Cell("D3").Style.Font.Bold = true;
+        ws.Cell("D3").Style.Font.Italic = true;
+        ws.Cell("D3").Style.Font.FontSize = 12;
+        ws.Row(3).Height = 21;
+
+        void Header(string range, string label)
+        {
+            ws.Range(range).Merge().FirstCell().Value = label;
+        }
+
+        Header("A6:A8", "No");
+        Header("B6:B8", "INVOICE NO");
+        Header("C6:C8", "AUDITOR");
+        Header("D6:D8", "HOMEBASE");
+        Header("E6:F6", "AUDIT DATE");
+        Header("E7:E8", "START");
+        Header("F7:F8", "ENDING");
+        Header("G6:G8", "FEE AUDIT");
+        Header("H6:I6", "LUMPSUM TRANSPORT");
+        Header("H7:H8", "LUMPSUM ");
+        Header("I7:I8", "TRANSPORT");
+        Header("J6:K6", "BPJS");
+        Header("J7:J8", "KESEHATAN");
+        Header("K7:K8", "KETENAGAKERJAAN");
+        Header("L6:L8", "VEHICLE");
+        Header("M6:M8", "INTERNET");
+        Header("N6:N8", "FREID DOCUMENT");
+        Header("O6:O8", "BAGASI");
+        Header("P6:P8", "HOTEL");
+        Header("Q6:Q8", "OTHERS");
+        Header("R6:R8", "TOTAL");
+
+        var header = ws.Range("A6:R8");
+        header.Style.Fill.BackgroundColor = XLColor.FromHtml("#E8E8E8");
+        header.Style.Font.FontName = "Tahoma";
+        header.Style.Font.FontSize = 10;
+        header.Style.Font.Bold = true;
+        header.Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+        header.Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+        header.Style.Alignment.WrapText = true;
+        SetAllBorders(header);
+
+        double[] widths = { 5.57, 37.57, 39.29, 21, 12, 11.71, 14, 14, 13.86,
+            12.57, 20.29, 11.57, 11.57, 18.29, 11.86, 11, 12.14, 16 };
+        for (var col = 1; col <= widths.Length; col++)
+            ws.Column(col).Width = widths[col - 1];
+
+        const int firstRow = 9;
+        const string amountFormat = "#,##0;(#,##0);\"-\"";
+        var r = firstRow;
+        foreach (var item in result.Items)
+        {
+            ws.Cell(r, 1).Value = r - firstRow + 1;
+            ws.Cell(r, 2).Value = item.InvoiceNo;
+            ws.Cell(r, 3).Value = item.AuditorName;
+            ws.Cell(r, 4).Value = item.Homebase;
+            if (item.AuditStart.HasValue) ws.Cell(r, 5).Value = item.AuditStart.Value.Date;
+            if (item.AuditEnd.HasValue) ws.Cell(r, 6).Value = item.AuditEnd.Value.Date;
+            ws.Cell(r, 7).Value = item.AuditFee;
+            ws.Cell(r, 8).Value = item.Lumpsum;
+            ws.Cell(r, 9).Value = item.Transport;
+            ws.Cell(r, 10).Value = item.BpjsKesehatan;
+            ws.Cell(r, 11).Value = item.BpjsKetenagakerjaan;
+            ws.Cell(r, 12).Value = item.Vehicle;
+            ws.Cell(r, 13).Value = item.Internet;
+            ws.Cell(r, 14).Value = item.FreidDocument;
+            ws.Cell(r, 15).Value = item.Bagasi;
+            ws.Cell(r, 16).Value = item.Hotel;
+            ws.Cell(r, 17).Value = item.Others;
+            ws.Cell(r, 18).FormulaA1 = $"SUM(G{r}:Q{r})";
+            r++;
+        }
+        if (r > firstRow)
+        {
+            SetAllBorders(ws.Range(firstRow, 1, r - 1, 18));
+            ws.Range(firstRow, 1, r - 1, 18).Style.Alignment.Vertical = XLAlignmentVerticalValues.Center;
+            ws.Range(firstRow, 3, r - 1, 3).Style.Font.FontName = "Tahoma";
+            ws.Range(firstRow, 4, r - 1, 6).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Center;
+            ws.Range(firstRow, 5, r - 1, 6).Style.NumberFormat.Format = "dd-mmm-yy";
+            ws.Range(firstRow, 7, r - 1, 18).Style.NumberFormat.Format = amountFormat;
+        }
+
+        // Template leaves one blank row between the details and grand total.
+        var totalRow = r + 1;
+        ws.Cell(totalRow, 2).Value = "TOTAL";
+        ws.Cell(totalRow, 2).Style.Alignment.Horizontal = XLAlignmentHorizontalValues.Right;
+        for (var col = 7; col <= 18; col++)
+        {
+            var cell = ws.Cell(totalRow, col);
+            var letter = ((char)('A' + col - 1)).ToString();
+            if (r > firstRow)
+                cell.FormulaA1 = $"SUM({letter}{firstRow}:{letter}{r - 1})";
+            else
+                cell.Value = 0m;
+        }
+        var totalRange = ws.Range(totalRow, 1, totalRow, 18);
+        totalRange.Style.Font.Bold = true;
+        totalRange.Style.Font.FontSize = 12;
+        ws.Range(totalRow, 7, totalRow, 18).Style.NumberFormat.Format = amountFormat;
+        SetAllBorders(totalRange);
+
+        using var stream = new MemoryStream();
+        workbook.SaveAs(stream);
+        return File(stream.ToArray(),
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            $"SUMMARY INVOICE AUDITOR_{month.ToString("MMMM_yyyy", CultureInfo.InvariantCulture)}.xlsx");
     }
 
     private async Task<InvoiceMonthlySummaryVM> BuildMonthlySummaryAsync(string period)
@@ -384,43 +489,124 @@ public class InvoiceController : Controller
             from user in users.DefaultIfEmpty()
             where claim.status == ClaimApproved && inv.Status == InvoiceCompleted
                 && claim.claim_date >= start && claim.claim_date < end
+                && claim.id == _context.TrxClaims
+                    .Where(c => c.trx_invoice_id == inv.Id && c.status != "DELETED")
+                    .OrderByDescending(c => c.created_date).ThenByDescending(c => c.id)
+                    .Select(c => c.id).FirstOrDefault()
             select new
             {
                 inv.Id,
                 inv.InvoiceNo,
+                inv.AppUserId,
                 ClaimId = claim.id,
                 AuditorName = user == null ? "-" : user.name,
-                AuditorCode = user == null ? "" : user.auditor_code
+                AuditorCode = user == null ? "" : user.auditor_code,
+                Homebase = user == null ? "" : user.homebase
             }).ToListAsync();
 
         var invoiceIds = invoices.Select(x => x.Id).ToList();
         var claimIds = invoices.Select(x => x.ClaimId).ToList();
-        var audits = await _context.TrxInvoiceDetails.AsNoTracking()
-            .Where(x => invoiceIds.Contains(x.TrxInvoiceId) && x.Status == InvoiceDetailClaimed)
-            .Select(x => new { x.TrxInvoiceId, x.AuditFee, x.LumpsumFee })
-            .ToListAsync();
+        // LEFT JOIN: retain recorded fees even if historical audit data is missing.
+        var audits = await (
+            from det in _context.TrxInvoiceDetails.AsNoTracking()
+            join aud in _context.trx_audits.AsNoTracking() on det.TrxAuditId equals aud.id into auditRows
+            from aud in auditRows.DefaultIfEmpty()
+            where invoiceIds.Contains(det.TrxInvoiceId) && det.Status == InvoiceDetailClaimed && !det.IsDeleted
+            select new
+            {
+                det.TrxInvoiceId,
+                det.AuditFee,
+                det.LumpsumFee,
+                Auditor2Id = aud == null ? null : aud.app_user_id_auditor2,
+                ExecutionTime = aud == null ? null : aud.audit_execution_time,
+                ExecutionTime2 = aud == null ? null : aud.audit_execution_time_auditor2,
+                ScheduleDate = aud == null ? null : aud.audit_schedule_date
+            }).ToListAsync();
         var expenses = await _context.TrxClaimDetails.AsNoTracking()
             .Where(x => claimIds.Contains(x.trx_claim_id))
-            .Select(x => new { x.trx_claim_id, x.amount })
+            .Select(x => new { x.trx_claim_id, x.claim_item_type, x.description, x.amount })
             .ToListAsync();
+        var auditsByInvoice = audits.ToLookup(x => x.TrxInvoiceId);
+        var expensesByClaim = expenses.ToLookup(x => x.trx_claim_id);
 
         var vm = new InvoiceMonthlySummaryVM
         {
             Period = periodMonth.ToString("yyyy-MM"),
             Start = startDay,
             EndExclusive = endExclusiveDay,
-            Items = invoices.Select(inv => new InvoiceMonthlySummaryLineVM
+            Items = invoices.Select(inv =>
             {
-                InvoiceId = inv.Id,
-                InvoiceNo = inv.InvoiceNo,
-                AuditorName = inv.AuditorName ?? "-",
-                AuditorCode = inv.AuditorCode ?? "",
-                TotalAmount = audits.Where(x => x.TrxInvoiceId == inv.Id)
-                    .Sum(x => x.AuditFee + (x.LumpsumFee ?? 0m))
-                    + expenses.Where(x => x.trx_claim_id == inv.ClaimId).Sum(x => x.amount)
-            }).OrderBy(x => x.AuditorName).ThenBy(x => x.InvoiceNo).ToList()
+                var lines = auditsByInvoice[inv.Id];
+                var dates = lines.Select(x =>
+                {
+                    var execution = !string.IsNullOrEmpty(inv.AppUserId) && inv.AppUserId == x.Auditor2Id
+                        ? x.ExecutionTime2 ?? x.ExecutionTime : x.ExecutionTime;
+                    if (execution.HasValue)
+                    {
+                        var value = execution.Value;
+                        return (DateTime?)(value.Kind == DateTimeKind.Utc
+                            ? TimeZoneInfo.ConvertTimeFromUtc(value, jakarta).Date : value.Date);
+                    }
+                    return x.ScheduleDate?.ToDateTime(TimeOnly.MinValue);
+                }).Where(x => x.HasValue).ToList();
+                var row = new InvoiceMonthlySummaryLineVM
+                {
+                    InvoiceId = inv.Id,
+                    InvoiceNo = inv.InvoiceNo,
+                    AuditorName = inv.AuditorName ?? "-",
+                    AuditorCode = inv.AuditorCode ?? "",
+                    Homebase = inv.Homebase ?? "",
+                    AuditStart = dates.Count == 0 ? null : dates.Min(),
+                    AuditEnd = dates.Count == 0 ? null : dates.Max(),
+                    AuditFee = lines.Sum(x => x.AuditFee),
+                    Lumpsum = lines.Sum(x => x.LumpsumFee ?? 0m)
+                };
+                foreach (var expense in expensesByClaim[inv.ClaimId])
+                {
+                    // Exactly one bucket per expense; never count the same amount twice.
+                    switch (GetSummaryExpenseCategory(expense.claim_item_type, expense.description))
+                    {
+                        case "TRANSPORT": row.Transport += expense.amount; break;
+                        case "BPJS_KESEHATAN": row.BpjsKesehatan += expense.amount; break;
+                        case "BPJS_KETENAGAKERJAAN": row.BpjsKetenagakerjaan += expense.amount; break;
+                        case "VEHICLE_MAINTENANCE": row.Vehicle += expense.amount; break;
+                        case "INTERNET": row.Internet += expense.amount; break;
+                        case "FREID_DOCUMENT": row.FreidDocument += expense.amount; break;
+                        case "BAGASI": row.Bagasi += expense.amount; break;
+                        case "HOTEL": row.Hotel += expense.amount; break;
+                        default: row.Others += expense.amount; break;
+                    }
+                }
+                return row;
+            }).OrderBy(x => x.AuditorName).ThenBy(x => x.InvoiceNo).ThenBy(x => x.InvoiceId).ToList()
         };
         return vm;
+    }
+
+    // Summary-only mapping. Do not change validation, approval or existing claim categories.
+    private static string GetSummaryExpenseCategory(string? itemType, string? description)
+    {
+        var type = (itemType ?? "").Trim().ToUpperInvariant();
+        if (type == "BPJS_KESEHATAN" || type == "BPJS_KETENAGAKERJAAN" ||
+            type == "VEHICLE_MAINTENANCE" || type == "INTERNET") return type;
+
+        // Mobile stores extra expenses under OTHER / OTHER-n. Use description only
+        // for these generic categories (or when type is missing).
+        var generic = string.IsNullOrWhiteSpace(type) || type == "OTHER" || type == "OTHERS" || type.StartsWith("OTHER-");
+        var candidate = generic ? description ?? "" : type;
+        var value = candidate.ToUpperInvariant();
+        var words = System.Text.RegularExpressions.Regex.Split(value, @"[^A-Z0-9]+");
+        bool Has(params string[] aliases) => words.Any(word => aliases.Contains(word));
+        bool Pair(string first, string second) => Has(first) && Has(second);
+
+        if (Has("BAGASI", "BAGGAGE", "LUGGAGE")) return "BAGASI";
+        if (Has("HOTEL", "PENGINAPAN", "LODGING", "ACCOMMODATION")) return "HOTEL";
+        if (Has("FREID", "FREIGHT", "FREIT") ||
+            ((Has("KIRIM", "PENGIRIMAN", "COURIER", "KURIR", "ONGKIR") || Has("DELIVERY")) &&
+             Has("DOKUMEN", "DOCUMENT", "DOCUMENTS"))) return "FREID_DOCUMENT";
+        if (Has("TRANSPORT", "TRANSPORTASI", "TRANSPORTATION", "TAXI", "TAKSI", "OJEK", "GOJEK", "GRAB", "TOL", "PARKIR", "PARKING", "BBM", "BENSIN", "PESAWAT", "BUS") ||
+            Pair("KERETA", "API")) return "TRANSPORT";
+        return generic ? "OTHER" : GetClaimExpenseCategory(type);
     }
 
     public async Task<IActionResult> Detail(string id)
@@ -2278,14 +2464,6 @@ public class InvoiceController : Controller
             string.IsNullOrWhiteSpace(user.bank_name) ? "-" : user.bank_name.Trim(),
             string.IsNullOrWhiteSpace(user.bank_account_number) ? "-" : user.bank_account_number.Trim()
         );
-    }
-
-    private static string Csv(string value)
-    {
-        value ??= "";
-        // Neutralize spreadsheet formulas in user-supplied text (Excel/LibreOffice CSV).
-        if (value.Length > 0 && "=+-@".Contains(value[0])) value = "'" + value;
-        return "\"" + value.Replace("\"", "\"\"") + "\"";
     }
 
     private static string SanitizeFileName(string value)
